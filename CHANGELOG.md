@@ -11,6 +11,7 @@ All notable changes to Faro are documented here. The format follows [Keep a Chan
 - Searches and other reads hold the database read gate, making concurrent search + checkpoint safe. Malformed WAL records stop replay at the last valid prefix, and a corrupt WAL header no longer wipes the log silently.
 - `Restore` loads the persisted graph directly (completing asymmetric WAL links) instead of rebuilding it, and `Replace` relinks moved nodes. SIMD kernels validate lengths at runtime in Release.
 - README samples use the string-keyed collection overload and are compiled by a Roslyn regression test. See `docs/REVIEW-FIXES.md`.
+- Audit follow-up: corruption-fuzz truncations now genuinely truncate (the earlier `Array.Resize` mutation was a no-op), a sparse > 2 GiB checkpoint regression proves long-offset opens, and an oversized forged page table is reported as invalid instead of overflowing checked arithmetic.
 
 ## [0.7.0] — Milestone 7
 

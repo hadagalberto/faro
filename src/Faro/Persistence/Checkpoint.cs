@@ -200,7 +200,15 @@ internal static class Checkpoint
         }
 
         int pageCount = (int)pageCount64;
-        byte[] table = ReadRange(stream, tableOffset, checked((int)(pageCount * PageRecordSize)), fileLength, "page table");
+        long tableBytes = (long)pageCount * PageRecordSize;
+        if (tableBytes > int.MaxValue)
+        {
+            // Reachable only from a forged header (a page table larger than 2 GB). Fail as an
+            // invalid table rather than letting checked arithmetic surface as OverflowException.
+            throw new InvalidDataException("invalid checkpoint page table");
+        }
+
+        byte[] table = ReadRange(stream, tableOffset, (int)tableBytes, fileLength, "page table");
 
         var definitions = new Dictionary<int, CollectionDefinition>();
         var vectors = new Dictionary<int, List<PersistedNode>>();
@@ -348,7 +356,14 @@ internal static class Checkpoint
             return result;
         }
 
-        byte[] table = ReadRange(stream, tableOffset, checked((int)(pageCount64 * PageRecordSize)), fileLength, "page table");
+        // Mirrors Checkpoint.Read: a forged page table larger than 2 GB is invalid data, never a
+        // checked-arithmetic overflow. (Read has already validated the header by this point.)
+        if ((long)pageCount64 * PageRecordSize > int.MaxValue)
+        {
+            return result;
+        }
+
+        byte[] table = ReadRange(stream, tableOffset, (int)(pageCount64 * PageRecordSize), fileLength, "page table");
         for (int i = 0; i < (int)pageCount64; i++)
         {
             int entry = i * PageRecordSize;

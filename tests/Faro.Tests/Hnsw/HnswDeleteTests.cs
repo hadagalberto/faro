@@ -198,6 +198,7 @@ public class HnswDeleteTests : PersistenceTestBase
         var vectorOfId = new float[vectors.Length][];
         int next = -1;
         int inserted = 0;
+        int deleteAttempts = 0;
         var deleted = new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
         CancellationToken cancel = TestContext.Current.CancellationToken;
         var adders = Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
@@ -205,6 +206,14 @@ public class HnswDeleteTests : PersistenceTestBase
             int i;
             while ((i = Interlocked.Increment(ref next)) < vectors.Length)
             {
+                // Never run more than ~40 inserts ahead of the deleter, so deletes really
+                // interleave with inserts however the scheduler runs the tasks (a slow CI runner
+                // used to finish every insert before the deleter got going).
+                while (Volatile.Read(ref inserted) - (10 * Volatile.Read(ref deleteAttempts)) > 40)
+                {
+                    Thread.Yield();
+                }
+
                 vectorOfId[index.Add(vectors[i])] = vectors[i];
                 Interlocked.Increment(ref inserted);
             }
@@ -212,17 +221,17 @@ public class HnswDeleteTests : PersistenceTestBase
         var deleter = Task.Run(() =>
         {
             // Delete the current entry point once per 10 inserts while inserts race with it.
-            int lastDeleteAt = 0;
+            // Pacing on the attempt count (not on the insert count seen last time) keeps the
+            // two loops from waiting on each other.
             while (!adders.All(t => t.IsCompleted))
             {
-                int now = Volatile.Read(ref inserted);
-                if (now - lastDeleteAt < 10)
+                if (Volatile.Read(ref inserted) < 10 * (Volatile.Read(ref deleteAttempts) + 1))
                 {
                     Thread.Yield();
                     continue;
                 }
 
-                lastDeleteAt = now;
+                Interlocked.Increment(ref deleteAttempts);
                 int entry = index.EntryPointId;
                 if (entry >= 0 && index.Delete(entry))
                 {

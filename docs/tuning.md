@@ -82,7 +82,7 @@ dotnet run -c Release --project benchmarks/Faro.AnnCompare -- --data text:benchm
 
 ## Delete cost
 
-`HnswIndex.Delete` keeps a reverse index of incoming links, so a delete visits only the nodes that link to the deleted one and re-links them. Measured with `IndexDeleteBenchmarks` (32-d unit vectors, `M = 16`, `EfConstruction = 100`, 1 000 deletes spread over the ids): 2.3 ms per delete at 20 000 nodes and 3.4 ms at 100 000. Before the reverse index the same workload took 2.9 ms and 12.7 ms, growing with the index size.
+`HnswIndex.Delete` keeps a reverse index of incoming links, so a delete visits only the nodes that link to the deleted one and re-links them. Measured with one stopwatch harness on the code before and after the change (32-d unit vectors, `M = 16`, `EfConstruction = 100`, 1 000 deletes spread over the ids, mean of three builds): before, 2.9 ms per delete at 20 000 nodes and 12.7 ms at 100 000; after, 3.1 ms and 3.8 ms. At 20 000 nodes the two are within noise, because most of the remaining cost is re-linking the in-neighbours, which does not depend on the index size. `benchmarks/Faro.Benchmarks` has the same workload as `IndexDeleteBenchmarks` (2.3 ms and 3.4 ms on the new code).
 
 ## Durability
 

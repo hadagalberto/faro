@@ -47,8 +47,8 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
             return;
         }
 
-        // Improvement item 12c: one writer per database. Two instances used to surface a raw
-        // sharing-violation IOException on the WAL (or, on some platforms, interleave writes).
+        // Improvement item 12c: one writer per database. A second instance used to fail with a raw
+        // sharing-violation IOException on the WAL, which did not say what was wrong.
         _lock = AcquireLock(path!);
         try
         {

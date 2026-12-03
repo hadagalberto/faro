@@ -466,8 +466,8 @@ public class FaroDbTests : PersistenceTestBase
     [Fact]
     public void OpenTwice_ThrowsLockedException()
     {
-        // Improvement item 12c: a database has one writer. A second open used to fail later with a
-        // raw sharing-violation IOException on the WAL (Windows) or succeed and interleave appends.
+        // Improvement item 12c: a database has one writer. A second open used to fail with a raw
+        // sharing-violation IOException on the WAL that did not name the cause.
         string path = DbPath();
         using (var db = FaroDb.Open(path))
         {

@@ -57,10 +57,15 @@ public class ReadmeSampleTests
 
         string source = Prelude + sample + "\n}\n}\n";
         SyntaxTree tree = CSharpSyntaxTree.ParseText(source, cancellationToken: TestContext.Current.CancellationToken);
+        // Reference every framework assembly (TRUSTED_PLATFORM_ASSEMBLIES) plus Faro. Using only the
+        // assemblies already loaded made the result depend on test order: run alone, the database
+        // sample failed because System.Text.Json had not been loaded yet.
+        string[] platform = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator);
 #pragma warning disable IL3000 // reference assemblies are loaded from disk in the test host, never single-file
-        var references = AppDomain.CurrentDomain.GetAssemblies()
-            .Where(assembly => !assembly.IsDynamic && !string.IsNullOrEmpty(assembly.Location))
-            .Select(assembly => MetadataReference.CreateFromFile(assembly.Location))
+        var references = platform
+            .Append(typeof(FaroDb).Assembly.Location)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(path => MetadataReference.CreateFromFile(path))
             .Cast<MetadataReference>()
             .ToList();
 #pragma warning restore IL3000

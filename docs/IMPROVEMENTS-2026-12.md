@@ -48,3 +48,8 @@ library's distance kernels), never from Faro's own output.
 - **HNSW.Net searches faster.** At equal ef it answers 1.5 to 1.9 times more queries per
   second; Faro's recall is equal or slightly higher and it builds faster. Search speed was not
   part of this round.
+- **Nightly job validated locally at reduced size only.** Pushes do not trigger it. The same
+  command with `FARO_CRASH_CYCLES=30` and `FARO_FUZZ_MULTIPLIER=10` passed (25 tests, 32 s). One
+  kill/reopen cycle took about 0.53 s locally, so 10 000 cycles take about 90 minutes there,
+  inside the job's 330-minute limit with room for a slower runner. Wall-clock timing tests
+  (`Category=Perf`) run only in that job.

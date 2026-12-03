@@ -85,6 +85,8 @@ index.Compact();    // reconstrói sem deletados, preservando ids
 
 `ExtendCandidates`, `KeepPrunedConnections` e `Mc` controlam o Algoritmo 4. Inserts rodam em paralelo entre si e com buscas. Veja os testes de invariantes e recall em `tests/Faro.Tests` e `tests/Faro.RecallTests`.
 
+O `EfSearch` necessário depende dos dados. Embeddings reais são agrupados e chegam a recall alto com o padrão 64; vetores aleatórios isotrópicos em 384 dimensões precisam de cerca de 256 para recall@10 acima de 0,95. A tabela medida de ef versus recall e a comparação com a biblioteca HNSW.Net nos mesmos dados (`benchmarks/Faro.AnnCompare`) estão em [docs/tuning.md](docs/tuning.md#recall-versus-efsearch).
+
 ## Quantização
 
 A busca pontua códigos compactos primeiro, mantém `k * rescore` candidatos e então faz rescore contra os vetores originais em precisão total antes de retornar os melhores `k`. O score retornado é sempre o de precisão total.

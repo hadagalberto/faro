@@ -93,6 +93,8 @@ index.Compact();          // rebuild without deleted nodes, ids unchanged
 
 `ExtendCandidates` (default on) and `KeepPrunedConnections` control Algorithm 4; `Mc` relaxes its diversity test. Inserts may run in parallel with each other and with searches. The span `Search(query, k, buffer)` overload is allocation-free in steady state. Recall gates live in `tests/Faro.RecallTests`.
 
+How high `EfSearch` must be depends on the data. Real embeddings are clustered and reach high recall at the default of 64; isotropic random vectors in 384 dimensions need about 256 for recall@10 above 0.95. The measured ef-versus-recall table, and a side-by-side comparison with the HNSW.Net library on the same data (`benchmarks/Faro.AnnCompare`), are in [docs/tuning.md](docs/tuning.md#recall-versus-efsearch).
+
 ## Quantization
 
 Both indexes accept an optional `Quantization` option. Searches score compact codes first, keep `k * rescore` candidates, then rescore them against the stored full-precision vectors before returning the best `k`. The returned score is always the full-precision one.
@@ -340,6 +342,7 @@ tests/Faro.RecallTests/      recall/quality gates (Flat ground truth)
 tests/Faro.VectorData.Tests/ end-to-end connector, LINQ filter and hybrid tests
 tests/Faro.Samples.Rag.Tests/ embedder, chunker and RAG pipeline tests
 benchmarks/Faro.Benchmarks/  BenchmarkDotNet suites
+benchmarks/Faro.AnnCompare/  recall and QPS against HNSW.Net and an exact oracle
 samples/Faro.Samples.Rag/    offline markdown RAG sample (hashing embedder + hybrid search)
 docs/                        architecture, file format, tuning
 ```

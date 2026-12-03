@@ -48,10 +48,41 @@ BenchmarkDotNet pinning and hardware reporting make these numbers machine-specif
 | --- | --- | --- |
 | `M` | 16 | Layer-0 degree bound is `2 * M`. Higher builds slower but improves recall on difficult data. |
 | `EfConstruction` | 200 | Larger builds slower and more connected; 128–400 is typical. |
-| `EfSearch` | 64 | The main recall/latency dial. Raise until recall stops improving; the recall suite gates at 64. |
+| `EfSearch` | 64 | The main recall/latency dial. Raise until recall stops improving; see "Recall versus EfSearch" below for how far that is on hard data. |
 | `Seed` | `null` | Set for reproducible levels and graphs; leave unset for randomized builds. |
 | `ExtendCandidates` / `KeepPrunedConnections` / `Mc` | `true` / `false` / 1.0 | Algorithm 4 knobs: candidate expansion, pruned fallback and diversity relaxation. Tests in `HnswAlgorithm4OptionsTests` prove each toggle changes the graph. |
 | `InitialCapacity` | 1024 | Pre-size for bulk loads to avoid node-array copies. |
+
+## Recall versus EfSearch
+
+How much `EfSearch` a target recall needs depends on the intrinsic dimension of the data, not on the vector length. Clustered data (real embeddings, where documents group into topics) reaches recall@10 near 1.0 at the default of 64. Isotropic random vectors are the worst case: every point is almost equidistant from every other, and the graph needs a much wider beam. Measure on your own data before lowering `EfSearch` for speed.
+
+Measured with `benchmarks/Faro.AnnCompare` on 5 000 vectors of 384 dimensions, 200 queries, cosine distance, `M = 16`, `EfConstruction = 200` (the defaults), single-threaded build and search, on an AMD Ryzen 9 7900X3D with .NET 10. Ground truth is an exact double-precision brute force that shares no code with either library. HNSW.Net is the `HNSW` NuGet package 26.11.7916 with the same `M`, construction beam, heuristic neighbour selection and candidate extension.
+
+| ef | Faro recall@10, random | HNSW.Net recall@10, random | Faro QPS, random | HNSW.Net QPS, random |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 0.449 | 0.422 | 6 581 | 10 221 |
+| 64 | 0.662 | 0.642 | 4 170 | 6 688 |
+| 128 | 0.859 | 0.850 | 2 449 | 3 386 |
+| 256 | 0.967 | 0.960 | 1 336 | 2 238 |
+| 512 | 0.998 | 0.997 | 880 | 1 641 |
+
+On the clustered set (50 overlapping Gaussian clusters, same size and dimension) both libraries reach recall@10 = 0.998 at ef = 32 and 1.000 from ef = 64. Build time on the random set: Faro 9.7 s, HNSW.Net 22.9 s.
+
+What the numbers say: Faro's graph is at least as good as the reference at every ef (recall equal or slightly higher), and it builds faster. HNSW.Net answers queries 1.5 to 1.9 times faster at the same ef, so at equal recall the two are closer than the QPS columns suggest but HNSW.Net is still ahead on raw search speed. For high-intrinsic-dimension data, set `EfSearch` to 256 or more if you need recall@10 above 0.95; `tests/Faro.RecallTests` gates that point (`Hnsw_Random384d_RecallImprovesWithEf`).
+
+Reproduce, or run on a public dataset (GloVe 100-d, downloaded by the script and never committed):
+
+```bash
+dotnet run -c Release --project benchmarks/Faro.AnnCompare -- --data random
+dotnet run -c Release --project benchmarks/Faro.AnnCompare -- --data clustered
+sh benchmarks/Faro.AnnCompare/download-glove.sh
+dotnet run -c Release --project benchmarks/Faro.AnnCompare -- --data text:benchmarks/Faro.AnnCompare/data/glove.6B.100d.txt --n 100000 --queries 1000
+```
+
+## Delete cost
+
+`HnswIndex.Delete` keeps a reverse index of incoming links, so a delete visits only the nodes that link to the deleted one and re-links them. Measured with `IndexDeleteBenchmarks` (32-d unit vectors, `M = 16`, `EfConstruction = 100`, 1 000 deletes spread over the ids): 2.3 ms per delete at 20 000 nodes and 3.4 ms at 100 000. Before the reverse index the same workload took 2.9 ms and 12.7 ms, growing with the index size.
 
 ## Durability
 

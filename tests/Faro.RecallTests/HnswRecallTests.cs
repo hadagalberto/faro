@@ -198,6 +198,53 @@ public class HnswRecallTests
         Assert.True(high >= 0.95, $"recall at ef=128 was {high:F3}");
     }
 
+    [Fact]
+    public void Hnsw_Random384d_RecallImprovesWithEf()
+    {
+        // Improvement item 10: isotropic Gaussian data in 384 dimensions has a high intrinsic
+        // dimension, the hard case for any HNSW (the review measured recall@10 = 0.67 at ef=64 and
+        // 0.98 at ef=256 for Faro, and 0.66 at ef=64 for HNSW.Net). The gate documents that ef is
+        // the knob and holds the ef=256 point. Ground truth: the double-precision BruteForceOracle.
+        const int count = 5_000;
+        const int dimensions = 384;
+        const int queryCount = 100;
+
+        var data = new float[]?[count];
+        for (int i = 0; i < count; i++)
+        {
+            data[i] = DeterministicRandom.GaussianVector(dimensions, DeterministicRandom.DeriveSeed(0xA11CE, i));
+        }
+
+        var queries = new List<float[]>(queryCount);
+        for (int i = 0; i < queryCount; i++)
+        {
+            queries.Add(DeterministicRandom.GaussianVector(dimensions, DeterministicRandom.DeriveSeed(0xB0B, i)));
+        }
+
+        // Default HNSW tunables (M=16, EfConstruction=200), as a user who changes nothing gets.
+        var hnsw = new HnswIndex(new HnswOptions { Dimensions = dimensions, Distance = Distance.Cosine, Seed = 42 });
+        for (int i = 0; i < count; i++)
+        {
+            hnsw.Add(data[i]!);
+        }
+
+        HashSet<int>[] truths = queries
+            .AsParallel().AsOrdered()
+            .Select(q => BruteForceOracle.TopK(data, q, K, BruteForceOracle.Metric.Cosine).ToHashSet())
+            .ToArray();
+
+        double previous = 0;
+        foreach (int ef in new[] { 64, 128, 256 })
+        {
+            double recall = MeasureRecall(hnsw, queries, truths, ef);
+            _output.WriteLine($"| ef={ef,-3} | 5k x 384 random Gaussian | recall@10 = {recall:F3} |");
+            Assert.True(recall >= previous - 0.01, $"recall fell from {previous:F3} to {recall:F3} when ef grew to {ef}");
+            previous = recall;
+        }
+
+        Assert.True(previous >= 0.95, $"recall@10 at ef=256 was {previous:F3}, below the 0.95 gate");
+    }
+
     private static double MeasureRecall(HnswIndex index, List<float[]> queries, HashSet<int>[] truths, int ef)
     {
         double sum = 0;

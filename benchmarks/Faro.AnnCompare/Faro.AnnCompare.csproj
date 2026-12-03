@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFrameworks>net10.0</TargetFrameworks>
+    <IsPackable>false</IsPackable>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Reference implementation (curiosity-ai/hnsw-sharp). Benchmark only; never shipped. -->
+    <PackageReference Include="HNSW" Version="26.11.7916" />
+    <!-- HNSW 26.11.7916 depends on MessagePack 3.1.0, which has published advisories; pin the patched release. -->
+    <PackageReference Include="MessagePack" Version="3.1.12" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Faro\Faro.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\tests\Shared\DeterministicRandom.cs" Link="Shared\DeterministicRandom.cs" />
+    <Compile Include="..\..\tests\Shared\BruteForceOracle.cs" Link="Shared\BruteForceOracle.cs" />
+  </ItemGroup>
+
+</Project>

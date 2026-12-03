@@ -22,6 +22,13 @@ namespace Faro.Internal;
 /// otherwise strip a node's last reverse link.
 /// </para>
 /// <para>
+/// <see cref="IncomingSnapshot"/> is a reverse index used by delete (improvement item 6): for each
+/// layer, a superset of the nodes that hold a link or backbone edge to this node. It may contain
+/// stale ids (a neighbour that later pruned the link), never misses a live edge, and is compacted
+/// when it grows past twice its last compacted size. It is rebuilt from the adjacency lists after a
+/// restore and is not persisted.
+/// </para>
+/// <para>
 /// <see cref="Deleted"/> is a tombstone flag: a deleted node keeps its own adjacency lists so it
 /// can still act as a traversal entry point, but searches never return it and never expand
 /// through a deleted neighbour. Links <em>to</em> deleted nodes are removed by neighbour repair
@@ -39,6 +46,12 @@ internal sealed class HnswNode
     private int[][] _neighbors;
     private int[][] _backbone;
     private int _deleted;
+
+    // Reverse index (see remarks). Guarded by _incomingGate, a leaf lock: no other lock is ever
+    // taken while it is held, so it can be acquired under any combination of node gates.
+    private readonly object _incomingGate = new();
+    private List<int>?[]? _incoming;
+    private int[]? _incomingCompactAt;
 
     internal HnswNode(int id, int level, VectorData vector, VectorData? bits, int layers)
     {
@@ -192,6 +205,71 @@ internal sealed class HnswNode
             }
 
             Replace(ref store, layer, updated);
+        }
+    }
+
+    /// <summary>
+    /// Records that <paramref name="sourceId"/> now has an edge (link or backbone) to this node on
+    /// <paramref name="layer"/>. Call it after the source's adjacency array has been updated.
+    /// </summary>
+    /// <param name="layer">Layer of the edge.</param>
+    /// <param name="sourceId">Id of the node that links here.</param>
+    /// <param name="nodes">Node table used to drop stale entries when the list is compacted.</param>
+    /// <param name="count">Number of valid entries in <paramref name="nodes"/>.</param>
+    /// <param name="compactFloor">Smallest list length that triggers a compaction.</param>
+    internal void AddIncoming(int layer, int sourceId, HnswNode?[] nodes, int count, int compactFloor)
+    {
+        if (layer > Level)
+        {
+            return;
+        }
+
+        lock (_incomingGate)
+        {
+            _incoming ??= new List<int>?[Level + 1];
+            _incomingCompactAt ??= new int[Level + 1];
+            List<int> list = _incoming[layer] ??= new List<int>(4);
+            if (list.Contains(sourceId))
+            {
+                return;
+            }
+
+            list.Add(sourceId);
+            int threshold = Math.Max(_incomingCompactAt[layer], compactFloor);
+            if (list.Count > threshold)
+            {
+                // Drop sources that no longer hold an edge here. Adjacency arrays are
+                // copy-on-write snapshots, so reading them needs no lock. A source that adds an
+                // edge after this read calls AddIncoming afterwards and re-inserts itself, so the
+                // superset property holds. Ids outside the table are kept (they are newer than it).
+                list.RemoveAll(id =>
+                    (uint)id < (uint)count && nodes[id] is { } source &&
+                    (layer > source.Level ||
+                     (Array.IndexOf(source.GetLinks(layer), Id) < 0 &&
+                      Array.IndexOf(source.GetBackbone(layer), Id) < 0)));
+                _incomingCompactAt[layer] = 2 * list.Count;
+            }
+        }
+    }
+
+    /// <summary>Returns a copy of the reverse index for one layer (a superset of the true in-edges).</summary>
+    internal int[] IncomingSnapshot(int layer)
+    {
+        lock (_incomingGate)
+        {
+            return _incoming is not null && layer < _incoming.Length && _incoming[layer] is { } list
+                ? list.ToArray()
+                : [];
+        }
+    }
+
+    /// <summary>Forgets the reverse index (before a rebuild, or once the node is a tombstone).</summary>
+    internal void ClearIncoming()
+    {
+        lock (_incomingGate)
+        {
+            _incoming = null;
+            _incomingCompactAt = null;
         }
     }
 

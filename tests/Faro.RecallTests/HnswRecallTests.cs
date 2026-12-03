@@ -96,6 +96,71 @@ public class HnswRecallTests
     }
 
     [Fact]
+    public void Hnsw_Clustered50k128d_RecallAfterDeleting10Percent_AtLeast090()
+    {
+        // Improvement item 6: recall must survive deletes. Same fixture and options as the 50k
+        // gate above; 10% of the nodes, chosen by a fixed hash, are deleted. Ground truth is the
+        // exact top-10 over the remaining vectors from the double-precision BruteForceOracle,
+        // which shares no code with the index.
+        const int count = 50_000;
+        const int dimensions = 128;
+        const int clusters = 500;
+
+        var (data, queries) = BuildClusteredData(count, dimensions, clusters, count / clusters);
+        var hnsw = new HnswIndex(new HnswOptions
+        {
+            Dimensions = dimensions,
+            Distance = Distance.Cosine,
+            M = 16,
+            EfConstruction = 200,
+            EfSearch = EfSearch,
+            Seed = 0x5eed_1234_5678,
+        });
+        foreach (var vector in data)
+        {
+            hnsw.Add(vector);
+        }
+
+        var remaining = new float[]?[count];
+        var deleteWatch = new Stopwatch();
+        int deleted = 0;
+        for (int id = 0; id < count; id++)
+        {
+            remaining[id] = data[id];
+            if (DeterministicRandom.DeriveSeed(0xDE1E7E, id) % 10 == 0)
+            {
+                deleteWatch.Start();
+                Assert.True(hnsw.Delete(id));
+                deleteWatch.Stop();
+                remaining[id] = null;
+                deleted++;
+            }
+        }
+
+        double sumRecall = 0;
+        int strongQueries = 0;
+        foreach (var query in queries)
+        {
+            var truth = BruteForceOracle.TopK(remaining, query, K, BruteForceOracle.Metric.Cosine).ToHashSet();
+            var hits = hnsw.Search(query, K, efSearch: EfSearch);
+            Assert.All(hits, hit => Assert.NotNull(remaining[hit.Id]));
+            double recall = hits.Count(hit => truth.Contains(hit.Id)) / (double)K;
+            sumRecall += recall;
+            if (recall >= 0.9)
+            {
+                strongQueries++;
+            }
+        }
+
+        double meanRecall = sumRecall / Queries;
+        _output.WriteLine(
+            $"deleted {deleted:N0} of {count:N0} in {deleteWatch.Elapsed.TotalSeconds:F2}s " +
+            $"({deleteWatch.Elapsed.TotalMilliseconds * 1000 / deleted:F0} us/delete); " +
+            $"recall@10 at ef={EfSearch} = {meanRecall:F3}, queries >= 0.9: {strongQueries}/{Queries}");
+        Assert.True(meanRecall >= 0.90, $"recall@10 after deleting 10% was {meanRecall:F3}, below the 0.90 gate.");
+    }
+
+    [Fact]
     public void Hnsw_RecallImprovesWithEfSearch()
     {
         const int count = 8_000;

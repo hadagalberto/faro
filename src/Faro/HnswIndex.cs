@@ -62,6 +62,7 @@ public sealed class HnswIndex
     // nodes (improvement item 1's concurrent probe). Inserts share the read side, so parallel
     // builds keep their throughput; searches never take this lock (adjacency is copy-on-write).
     private readonly ReaderWriterLockSlim _topologyLock = new(LockRecursionPolicy.NoRecursion);
+    private long _incomingExamined;
     private HnswNode?[] _nodes;
     private int _count;
     private int _entryPointId = -1;
@@ -398,16 +399,14 @@ public sealed class HnswIndex
 
             for (int layer = 0; layer <= node.Level; layer++)
             {
-                // Pruning can leave links asymmetric, so sweep every node: a live node may hold
-                // a link to the victim even when the victim no longer links back to it.
+                // Pruning can leave links asymmetric: a live node may hold a link to the victim
+                // even when the victim no longer links back to it. The reverse index lists every
+                // such node (improvement item 6), so only those are visited instead of the whole
+                // graph, in the same ascending order the full sweep used.
+                int[] sources = IncomingSources(node, layer, view);
                 var repair = new List<int>();
-                for (int otherId = 0; otherId < view.Count; otherId++)
+                foreach (int otherId in sources)
                 {
-                    if (otherId == id)
-                    {
-                        continue;
-                    }
-
                     HnswNode? other = view.Nodes[otherId];
                     if (other is null || layer > other.Level)
                     {
@@ -435,13 +434,8 @@ public sealed class HnswIndex
                     }
                 }
 
-                for (int otherId = 0; otherId < view.Count; otherId++)
+                foreach (int otherId in sources)
                 {
-                    if (otherId == id)
-                    {
-                        continue;
-                    }
-
                     HnswNode? other = view.Nodes[otherId];
                     if (other is null || layer > other.Level)
                     {
@@ -502,6 +496,8 @@ public sealed class HnswIndex
                 }
             }
 
+            // Nothing links to a tombstone any more and nothing new ever will.
+            node.ClearIncoming();
             return true;
         }
         finally
@@ -707,6 +703,7 @@ public sealed class HnswIndex
             {
                 a.AddLink(layer, b.Id);
                 b.AddLink(layer, a.Id);
+                NoteEdges(a, b, layer, view);
 
                 int[] links = b.GetLinks(layer);
                 if (links.Length > maxDegree)
@@ -779,6 +776,7 @@ public sealed class HnswIndex
             {
                 a.AddLink(layer, b.Id);
                 b.AddLink(layer, a.Id);
+                NoteEdges(a, b, layer, view);
                 TrimLinks(a, layer, maxDegree, view);
                 TrimLinks(b, layer, maxDegree, view);
             }
@@ -797,7 +795,7 @@ public sealed class HnswIndex
     }
 
     /// <summary>Adds a reciprocal spine edge. Lock order by id keeps concurrent inserts deadlock-free.</summary>
-    private static void AddBackboneEdge(HnswNode a, HnswNode b, int layer, HnswGraphView view)
+    private void AddBackboneEdge(HnswNode a, HnswNode b, int layer, HnswGraphView view)
     {
         int lo = Math.Min(a.Id, b.Id);
         int hi = Math.Max(a.Id, b.Id);
@@ -814,9 +812,97 @@ public sealed class HnswIndex
             {
                 a.AddBackbone(layer, b.Id);
                 b.AddBackbone(layer, a.Id);
+                NoteEdges(a, b, layer, view);
             }
         }
     }
+
+    /// <summary>
+    /// Records a new reciprocal edge in both nodes' reverse indexes (improvement item 6). Called
+    /// after the adjacency arrays changed; pruning never needs a matching call because the
+    /// reverse index is a superset that tolerates stale entries.
+    /// </summary>
+    private void NoteEdges(HnswNode a, HnswNode b, int layer, HnswGraphView view)
+    {
+        int floor = IncomingCompactFloor;
+        b.AddIncoming(layer, a.Id, view.Nodes, view.Count, floor);
+        a.AddIncoming(layer, b.Id, view.Nodes, view.Count, floor);
+    }
+
+    private int IncomingCompactFloor => 2 * _m0;
+
+    /// <summary>
+    /// Ids that may hold an edge to <paramref name="node"/> on <paramref name="layer"/>, ascending.
+    /// Ascending order makes delete repair visit nodes in the same order as the full sweep it
+    /// replaces, so the resulting graph is identical.
+    /// </summary>
+    private int[] IncomingSources(HnswNode node, int layer, HnswGraphView view)
+    {
+        int[] incoming = node.IncomingSnapshot(layer);
+        int kept = 0;
+        for (int i = 0; i < incoming.Length; i++)
+        {
+            int id = incoming[i];
+            if (id != node.Id && (uint)id < (uint)view.Count)
+            {
+                incoming[kept++] = id;
+            }
+        }
+
+        Array.Sort(incoming, 0, kept);
+        Interlocked.Add(ref _incomingExamined, kept);
+        return kept == incoming.Length ? incoming : incoming[..kept];
+    }
+
+    /// <summary>Rebuilds every reverse index from the adjacency lists (after a restore).</summary>
+    private void RebuildIncoming(HnswNode?[] nodes, int count)
+    {
+        for (int id = 0; id < count; id++)
+        {
+            nodes[id]?.ClearIncoming();
+        }
+
+        int floor = IncomingCompactFloor;
+        for (int id = 0; id < count; id++)
+        {
+            HnswNode? source = nodes[id];
+            if (source is null)
+            {
+                continue;
+            }
+
+            int[][] links = source.Neighbors;
+            int[][] backbone = source.Backbone;
+            for (int layer = 0; layer <= source.Level; layer++)
+            {
+                foreach (int target in links[layer])
+                {
+                    if ((uint)target < (uint)count && nodes[target] is { } node)
+                    {
+                        node.AddIncoming(layer, id, nodes, count, floor);
+                    }
+                }
+
+                foreach (int target in backbone[layer])
+                {
+                    if ((uint)target < (uint)count && nodes[target] is { } node)
+                    {
+                        node.AddIncoming(layer, id, nodes, count, floor);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>Test hook: the reverse-index entry list of a node on one layer.</summary>
+    internal int[] IncomingOf(int id, int layer)
+    {
+        HnswGraphView view = CaptureView();
+        return (uint)id < (uint)view.Count && view.Nodes[id] is { } node ? node.IncomingSnapshot(layer) : [];
+    }
+
+    /// <summary>Test hook: total candidate in-neighbours examined by delete and relink so far.</summary>
+    internal long IncomingExamined => Interlocked.Read(ref _incomingExamined);
 
     /// <summary>
     /// Algorithm 4. Returns at most <paramref name="maxDegree"/> diverse neighbours of
@@ -1797,6 +1883,7 @@ public sealed class HnswIndex
             // whole graph from vectors: O(edges) rather than O(n·log n), which used to take 82 s
             // to reopen 20k x 128 versus 0.14 s to write the checkpoint.
             RestoreReciprocalLinks(restored, count);
+            RebuildIncoming(restored, count);
             RepairUnreachableNodes();
             RestoredFromStoredTopology = true;
         }
@@ -2054,13 +2141,8 @@ public sealed class HnswIndex
                 }
             }
 
-            for (int otherId = 0; otherId < view.Count; otherId++)
+            foreach (int otherId in IncomingSources(node, layer, view))
             {
-                if (otherId == node.Id)
-                {
-                    continue;
-                }
-
                 HnswNode? other = view.Nodes[otherId];
                 if (other is null || layer > other.Level)
                 {
@@ -2074,6 +2156,9 @@ public sealed class HnswIndex
             node.SetLinks(layer, []);
             node.SetBackbone(layer, []);
         }
+
+        // No edge points at the node any more; ConnectNode below records the new ones.
+        node.ClearIncoming();
 
         int entryId = view.EntryPointId;
         if (entryId < 0 || entryId == node.Id)

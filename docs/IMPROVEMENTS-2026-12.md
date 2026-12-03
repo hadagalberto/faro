@@ -53,3 +53,9 @@ library's distance kernels), never from Faro's own output.
   kill/reopen cycle took about 0.53 s locally, so 10 000 cycles take about 90 minutes there,
   inside the job's 330-minute limit with room for a slower runner. Wall-clock timing tests
   (`Category=Perf`) run only in that job.
+
+## Independent review follow-up
+
+| Finding | Status | Test |
+|---------|--------|------|
+| `README.md:5` said "Status — Milestone 7" (and README.pt-BR "Marco 7") while `Directory.Build.props` builds 0.8.0 | DONE | `PackagingTests.Readme_StatusLineNamesTheCurrentVersion` (both READMEs): the status line must contain the `VersionPrefix` and no milestone number. It failed on the old READMEs. |

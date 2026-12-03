@@ -36,6 +36,7 @@ Improvement round of 2026-12; the item-by-item status is in [docs/IMPROVEMENTS-2
 - A crash between installing a checkpoint and resetting the WAL no longer replays the old log on top of the new checkpoint (after a collection drop and re-create this made the database impossible to open).
 - `Durability.Batched` no longer loses acknowledged single `Upsert` calls when the process is killed.
 - Documentation: the `Checkpoint` XML doc and the tuning guide no longer claim searches are unsafe during a checkpoint.
+- Documentation: the README status line said "Milestone 7" while the package is 0.8.0; README.md and README.pt-BR.md now name the 0.8.0 preview, and `PackagingTests.Readme_StatusLineNamesTheCurrentVersion` checks it against `Directory.Build.props`.
 - Documentation: `UpsertBatch` is documented as not atomic; `*Async` methods are documented as thread-pool wrappers; reopen is documented as completing links and re-linking nodes (results can differ slightly from before the reopen); `HnswIndex.Count` is documented as including deleted nodes.
 
 - Checkpoint pages with a failed CRC32C, an out-of-range position or a malformed body now raise `FaroCorruptionException` instead of being treated as absent; `FaroDb.OpenWithRecovery` / `FaroOptions.Recovery` opt into salvaging valid data with a per-region `RecoveryReport`. Checkpoint reads use 64-bit offsets, so files over 2 GB open.

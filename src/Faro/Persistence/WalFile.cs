@@ -51,7 +51,7 @@ internal sealed class WalFile : IDisposable
     private const int MaxRecordBytes = 256 * 1024 * 1024;
     private const uint CurrentVersion = 2;
 
-    /// <summary>Upper bound on records left in the 64 KB FileStream buffer in Batched mode.</summary>
+    /// <summary>Records appended between two fsyncs in Batched mode (they still reach the OS on every append).</summary>
     private const int FlushIntervalAppends = 256;
 
     private static readonly byte[] Magic = "FAROWAL1"u8.ToArray();
@@ -141,6 +141,14 @@ internal sealed class WalFile : IDisposable
                         _stream.Flush(flushToDisk: true);
                         _appendsSinceFlush = 0;
                         _dirty = false;
+                    }
+                    else
+                    {
+                        // Improvement item 5: hand every acknowledged record to the OS. The page
+                        // cache survives a process crash (kill -9, FailFast, OOM kill); only power
+                        // loss can drop records written since the last fsync, as with SQLite's
+                        // synchronous=NORMAL.
+                        _stream.Flush(flushToDisk: false);
                     }
 
                     break;

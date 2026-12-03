@@ -36,6 +36,71 @@ public class WalDurabilityTests : PersistenceTestBase
     }
 
     [Fact]
+    public void BatchedSingleUpserts_SurviveProcessKill()
+    {
+        // Improvement item 5: with the default Batched mode, single Upsert calls stayed in the
+        // 64 KB FileStream buffer until the 256th append, so a crash lost up to 255 acknowledged
+        // records (1000 = 3 x 256 + 232 here). Every returned Upsert must now be in the OS.
+        const int Count = 1000;
+        string path = DbPath("single.faro");
+        (int exitCode, string output) = CrashWorkerProcess.Run(
+            path, ((int)Durability.Batched).ToString(), Count.ToString(), "single");
+        Assert.NotEqual(0, exitCode);
+        Assert.Contains("faro-crash-probe", output);
+
+        using var db = FaroDb.Open(path);
+        FaroDbCollection<Doc> loaded = db.GetOrCreateCollection("docs", Options());
+        var missing = Enumerable.Range(0, Count).Where(key => !loaded.ContainsKey(key)).ToArray();
+        Assert.True(missing.Length == 0, $"{missing.Length} acknowledged upserts lost, first {missing.FirstOrDefault()}");
+        Assert.Equal(Count, loaded.Count);
+    }
+
+    [Fact]
+    public void KillDuringSingleUpserts_EveryAcknowledgedKeySurvives()
+    {
+        // A plain kill (TerminateProcess / SIGKILL) in the middle of writes, repeated. The worker
+        // prints each key after Upsert returns; every printed key must be there after reopen.
+        // The nightly workflow raises the cycle count through FARO_CRASH_CYCLES.
+        int cycles = int.TryParse(Environment.GetEnvironmentVariable("FARO_CRASH_CYCLES"), out int configured) ? configured : 3;
+        string path = DbPath("kill.faro");
+        int nextKey = 0;
+        for (int cycle = 0; cycle < cycles; cycle++)
+        {
+            int lastAcknowledged = nextKey - 1;
+            int target = nextKey + 40 + (cycle * 37 % 60);
+            using (Process child = Process.Start(CrashWorkerProcess.StartInfo(
+                path, ((int)Durability.Batched).ToString(), nextKey.ToString(), "upsert-forever"))!)
+            {
+                string? line;
+                while ((line = child.StandardOutput.ReadLine()) is not null)
+                {
+                    lastAcknowledged = int.Parse(line);
+                    if (lastAcknowledged >= target)
+                    {
+                        break;
+                    }
+                }
+
+                child.Kill(entireProcessTree: true);
+                child.WaitForExit();
+                Assert.True(lastAcknowledged >= target, "worker exited before reaching the target: " + child.StandardError.ReadToEnd());
+            }
+
+            using (var db = FaroDb.Open(path))
+            {
+                FaroDbCollection<Doc> loaded = db.GetOrCreateCollection("docs", Options());
+                for (int key = 0; key <= lastAcknowledged; key++)
+                {
+                    Assert.True(loaded.ContainsKey(key), $"cycle {cycle}: acknowledged key {key} lost (last ack {lastAcknowledged})");
+                }
+
+                // Keys past the last acknowledgement may or may not have reached the log.
+                nextKey = loaded.Keys.Max() + 1;
+            }
+        }
+    }
+
+    [Fact]
     public void MidLogBitFlip_WithValidRecordsAfter_ThrowsAndKeepsFile()
     {
         // Improvement item 3: a damaged frame followed by valid frames used to be treated as a

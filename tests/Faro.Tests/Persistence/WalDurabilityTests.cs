@@ -18,40 +18,12 @@ public class WalDurabilityTests : PersistenceTestBase
     {
         const int Count = 520;
         string path = DbPath("crash.faro");
-        string project = Path.Combine(RepositoryRoot(), "tests", "Faro.CrashWorker", "Faro.CrashWorker.csproj");
-
-        var start = new ProcessStartInfo("dotnet")
-        {
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        start.ArgumentList.Add("run");
-        start.ArgumentList.Add("--project");
-        start.ArgumentList.Add(project);
-        start.ArgumentList.Add("-c");
-        start.ArgumentList.Add("Release");
-        start.ArgumentList.Add("-f");
-#if NET10_0
-        start.ArgumentList.Add("net10.0");
-#else
-        start.ArgumentList.Add("net8.0");
-#endif
-        start.ArgumentList.Add("--");
-        start.ArgumentList.Add(path);
-        start.ArgumentList.Add(((int)Durability.Batched).ToString());
-        start.ArgumentList.Add(Count.ToString());
-
-        using Process? child = Process.Start(start);
-        Assert.NotNull(child);
-        string stdout = child.StandardOutput.ReadToEnd();
-        string stderr = child.StandardError.ReadToEnd();
-        Assert.True(child.WaitForExit(TimeSpan.FromMinutes(3)), "crash worker timed out");
-        Assert.NotEqual(0, child.ExitCode); // FailFast must terminate the process abnormally
-        // A build failure also exits non-zero; require a WAL with real frames so that cannot pass.
+        (int exitCode, string output) = CrashWorkerProcess.Run(path, ((int)Durability.Batched).ToString(), Count.ToString());
+        Assert.NotEqual(0, exitCode); // FailFast must terminate the process abnormally
+        // A startup failure also exits non-zero; require a WAL with real frames so that cannot pass.
         Assert.True(File.Exists(path + WalFile.Suffix) &&
-                    new FileInfo(path + WalFile.Suffix).Length > 16,
-            "crash worker produced no WAL records: " + stderr + stdout);
+                    new FileInfo(path + WalFile.Suffix).Length > WalFile.HeaderSize,
+            "crash worker produced no WAL records: " + output);
 
         // Hand-derived: every record of a completed batch was fsynced before the crash.
         using var db = FaroDb.Open(path);
@@ -61,6 +33,97 @@ public class WalDurabilityTests : PersistenceTestBase
         {
             Assert.True(loaded.ContainsKey(i), $"key {i} lost across FailFast crash");
         }
+    }
+
+    [Fact]
+    public void MidLogBitFlip_WithValidRecordsAfter_ThrowsAndKeepsFile()
+    {
+        // Improvement item 3: a damaged frame followed by valid frames used to be treated as a
+        // torn tail: the 40 later fsynced records were dropped and the file was truncated.
+        string path = WriteFiftyRecords();
+        string walPath = path + WalFile.Suffix;
+        byte[] damaged = FlipInsideRecord(walPath, key: 10);
+
+        Assert.Throws<FaroCorruptionException>(() =>
+        {
+            using var _ = FaroDb.Open(path);
+        });
+        Assert.Equal(damaged, File.ReadAllBytes(walPath));
+        Assert.False(File.Exists(walPath + ".corrupt"));
+    }
+
+    [Fact]
+    public void MidLogBitFlip_Salvage_ReportsAndPreservesCopy()
+    {
+        string path = WriteFiftyRecords();
+        string walPath = path + WalFile.Suffix;
+        byte[] damaged = FlipInsideRecord(walPath, key: 10);
+
+        using (var db = FaroDb.OpenWithRecovery(path, null, out CorruptionReport report))
+        {
+            CorruptionIssue issue = Assert.Single(report.Issues);
+            Assert.Equal(RecoveryIssueKind.Corruption, issue.Kind);
+            Assert.Equal(WalFrames(damaged)[11].Start, issue.Offset); // frame 0 is the create record
+            FaroDbCollection<Doc> docs = db.GetOrCreateCollection("docs", Options());
+            Assert.Equal(10, docs.Count);
+            for (int key = 0; key < 10; key++)
+            {
+                Assert.True(docs.ContainsKey(key));
+            }
+
+            Assert.Equal(damaged, File.ReadAllBytes(walPath + ".corrupt"));
+            docs.Upsert(100, OneHot(4), MakeDoc(100));
+        }
+
+        // The log was cut at the damage, so the record written after salvage is replayable.
+        using var reopened = FaroDb.Open(path);
+        FaroDbCollection<Doc> final = reopened.GetOrCreateCollection("docs", Options());
+        Assert.Equal(11, final.Count);
+        Assert.True(final.ContainsKey(100));
+        Assert.False(reopened.RecoveryReport.HasIssues);
+    }
+
+    [Fact]
+    public void TornLastRecord_IsTruncatedAndReported()
+    {
+        string path = WriteFiftyRecords();
+        string walPath = path + WalFile.Suffix;
+        byte[] wal = File.ReadAllBytes(walPath);
+        (int lastStart, int lastLength) = WalFrames(wal)[^1];
+        int cut = lastStart + 9 + lastLength / 2; // inside the last frame's payload
+        File.WriteAllBytes(walPath, wal.AsSpan(0, cut).ToArray());
+
+        using var db = FaroDb.Open(path);
+        CorruptionIssue issue = Assert.Single(db.RecoveryReport.Issues);
+        Assert.Equal(RecoveryIssueKind.TornTail, issue.Kind);
+        Assert.Equal(lastStart, issue.Offset);
+        Assert.Equal(cut - lastStart, issue.Length); // bytes dropped
+        Assert.False(db.RecoveryReport.HasCorruption);
+        Assert.Equal(lastStart, new FileInfo(walPath).Length);
+        Assert.Equal(49, db.GetOrCreateCollection("docs", Options()).Count);
+    }
+
+    private string WriteFiftyRecords()
+    {
+        string path = DbPath();
+        using var db = FaroDb.Open(path, new FaroOptions { Durability = Durability.Always });
+        FaroDbCollection<Doc> docs = db.GetOrCreateCollection("docs", Options());
+        for (int key = 0; key < 50; key++)
+        {
+            docs.Upsert(key, OneHot(key % 16), MakeDoc(key));
+        }
+
+        return path;
+    }
+
+    /// <summary>Flips one payload byte of the upsert for <paramref name="key"/> (frame key + 1).</summary>
+    private static byte[] FlipInsideRecord(string walPath, int key)
+    {
+        byte[] wal = File.ReadAllBytes(walPath);
+        (int start, int length) = WalFrames(wal)[key + 1];
+        wal[start + 9 + length / 2] ^= 0x10;
+        File.WriteAllBytes(walPath, wal);
+        return wal;
     }
 
     [Fact]
@@ -120,22 +183,42 @@ public class WalDurabilityTests : PersistenceTestBase
             wal.AsSpan(start + 4, 4), Crc32C.Compute([type], payload)); // keep the frame CRC valid
         File.WriteAllBytes(walPath, wal);
 
-        using var reopened = FaroDb.Open(path);
-        FaroDbCollection<Doc> recovered = reopened.GetOrCreateCollection("docs", Options());
-        // Hand-derived: frames 0 and 1 are valid (create + key 0). Frame 2 is malformed and
-        // frames 3 and 4 must NOT be applied even though their CRCs are fine.
-        Assert.Equal(1, recovered.Count);
-        Assert.True(recovered.ContainsKey(0));
-        Assert.False(recovered.ContainsKey(1));
-        Assert.False(recovered.ContainsKey(2));
-        Assert.False(recovered.ContainsKey(3));
+        // Improvement item 3: strict open used to stop at the malformed record without a word,
+        // and later appends landed behind it where no replay could reach them. Strict now refuses
+        // and leaves the file alone; salvage keeps the prefix, preserves a copy and cuts the log.
+        Assert.Throws<FaroCorruptionException>(() =>
+        {
+            using var _ = FaroDb.Open(path);
+        });
+        Assert.Equal(wal, File.ReadAllBytes(walPath));
+
+        using (var reopened = FaroDb.OpenWithRecovery(path, null, out CorruptionReport report))
+        {
+            FaroDbCollection<Doc> recovered = reopened.GetOrCreateCollection("docs", Options());
+            // Hand-derived: frames 0 and 1 are valid (create + key 0). Frame 2 is malformed and
+            // frames 3 and 4 must NOT be applied even though their CRCs are fine.
+            Assert.Equal(1, recovered.Count);
+            Assert.True(recovered.ContainsKey(0));
+            Assert.False(recovered.ContainsKey(1));
+            Assert.False(recovered.ContainsKey(2));
+            Assert.False(recovered.ContainsKey(3));
+            Assert.Contains(report.Issues, issue => issue.Kind == RecoveryIssueKind.Corruption && issue.Offset == start);
+            Assert.Equal(wal, File.ReadAllBytes(walPath + ".corrupt"));
+            recovered.Upsert(7, OneHot(7), MakeDoc(7));
+        }
+
+        // The record written after salvage must survive the next strict open.
+        using var final = FaroDb.Open(path);
+        FaroDbCollection<Doc> finalDocs = final.GetOrCreateCollection("docs", Options());
+        Assert.Equal(2, finalDocs.Count);
+        Assert.True(finalDocs.ContainsKey(0) && finalDocs.ContainsKey(7));
     }
 
     private static (int Start, int Length)[] WalFrames(byte[] wal)
     {
         Assert.Equal("FAROWAL1"u8.ToArray(), wal.AsSpan(0, 8).ToArray());
         var result = new List<(int, int)>();
-        int offset = 16;
+        int offset = 32; // format version 2 header (improvement item 4)
         while (offset < wal.Length)
         {
             int length = BinaryPrimitives.ReadInt32LittleEndian(wal.AsSpan(offset, 4));
@@ -145,17 +228,5 @@ public class WalDurabilityTests : PersistenceTestBase
         }
 
         return result.ToArray();
-    }
-
-    private static string RepositoryRoot()
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "Faro.sln")))
-        {
-            dir = dir.Parent;
-        }
-
-        Assert.NotNull(dir);
-        return dir.FullName;
     }
 }

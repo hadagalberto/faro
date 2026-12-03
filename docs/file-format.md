@@ -1,4 +1,4 @@
-# Faro file format (version 1)
+# Faro file format (version 2)
 
 Faro persists one database as two files: a checkpoint (`knowledge.faro`) and its write-ahead log (`knowledge.faro.wal`). Both are versioned, little-endian and checksummed with CRC32C (Castagnoli, reflected polynomial `0x82F63B78`). The layout below is what the code in `src/Faro/Persistence` reads and writes; changing a byte offset requires a format version bump.
 
@@ -6,14 +6,15 @@ Faro persists one database as two files: a checkpoint (`knowledge.faro`) and its
 
 - One `.faro` file per database, with vector pages read through a memory map.
 - Self-describing enough to reject unsupported versions and damaged pages cleanly.
-- Crash-safe: committed WAL records survive; a torn trailing write is ignored and truncated on open.
+- Crash-safe: committed WAL records survive; a torn trailing write is ignored, truncated and reported on open.
+- Loud on damage: a damaged checkpoint page, page table or WAL record in the middle of the log is never mistaken for "absent" or "torn".
 - Deterministic: the same operation log on the same options produces byte-identical checkpoint files.
 
 ## Top-level layout
 
 | Region | Contents |
 | --- | --- |
-| Header | Magic `FARO`, version, header checksum, database id, page-table offset/count |
+| Header | Magic `FARO`, version, page-table checksum, database id, checkpoint generation, page-table offset/count, header checksum |
 | Page table | Fixed-size records: page kind, collection id, offset, length, CRC32C |
 | Vector pages | Stored `float32` vectors (or packed sign bits for Hamming), 64-byte aligned |
 | Graph pages | HNSW node levels and per-layer adjacency lists |
@@ -28,11 +29,11 @@ All integers are little-endian. Padding bytes are zero. Checkpoints are built in
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 4 | Magic `FARO` |
-| 4 | 4 | Format version (currently `1`) |
+| 4 | 4 | Format version (currently `2`) |
 | 8 | 4 | Header size (128) |
-| 12 | 4 | Reserved (zero) |
+| 12 | 4 | CRC32C of the whole page table (`pageCount × 32` bytes); version 2 only, zero in version 1 |
 | 16 | 8 | Database id: FNV-1a of all serialized collection definitions |
-| 24 | 8 | Reserved (zero) |
+| 24 | 8 | Checkpoint generation (version 2; version 1 files are generation 0) |
 | 32 | 8 | Page-table offset (128) |
 | 40 | 4 | Page count |
 | 44 | 4 | Collection count |
@@ -40,7 +41,19 @@ All integers are little-endian. Padding bytes are zero. Checkpoints are built in
 | 64 | 4 | CRC32C over bytes `[0,64)` |
 | 68 | 60 | Reserved (zero) |
 
-A missing file, a bad magic/version/header size or a header checksum mismatch raises `InvalidDataException` on open. A valid file whose page has a bad checksum, an out-of-range offset/length, or a malformed but CRC-valid body raises `FaroCorruptionException` — it is never silently treated as absent. `FaroDb.OpenWithRecovery` (or `FaroOptions.Recovery = CheckpointRecovery.Salvage`) opts in to skipping damaged pages and reports every skipped region on `FaroDb.RecoveryReport`; the original files are not rewritten by that open. Offsets are read as 64-bit values from a stream, so files larger than 2 GB are supported.
+Both the page-table checksum and the generation sit inside bytes `[0,64)`, so the header checksum covers them too.
+
+A missing file, a bad magic/version/header size or a header checksum mismatch raises `InvalidDataException` on open. Everything else that is damaged or inconsistent raises `FaroCorruptionException` — it is never silently treated as absent:
+
+- a page-table checksum mismatch (version 2);
+- a page with a bad checksum, an out-of-range offset/length, or a malformed but CRC-valid body;
+- an unknown page kind, or two pages of the same kind for one collection;
+- a definition page whose collection id differs from its page-table entry, or two collections with the same name;
+- a collection that lacks any of its five pages (definition, vectors, graph, payloads, text), including pages whose collection id has no definition;
+- vector and graph pages that disagree on the node set, a vector of the wrong size, or a payload record for a missing or deleted node;
+- a header collection count that differs from the collections in the page table.
+
+Version 1 files (no page-table checksum, no generation) are still read; the structural checks above apply to them as well. The next checkpoint writes version 2. `FaroDb.OpenWithRecovery` (or `FaroOptions.Recovery = CheckpointRecovery.Salvage`) opts in to skipping damage and reports every skipped region on `FaroDb.RecoveryReport`. Salvage drops a damaged collection as a whole — it never loads part of a collection — and the checkpoint file is not rewritten by that open. Offsets are read as 64-bit values from a stream, so files larger than 2 GB are supported.
 
 ## Page table
 
@@ -56,7 +69,7 @@ A missing file, a bad magic/version/header size or a header checksum mismatch ra
 | 24 | 4 | CRC32C of the page contents |
 | 28 | 4 | Reserved (zero) |
 
-Page kinds: `1` collection definition, `2` vectors, `3` graph, `4` payloads, `5` text. Pages are written in collection-id order and each starts at a 64-byte-aligned offset. A collection is loaded only when its definition, vector and graph pages are all present and valid.
+Page kinds: `1` collection definition, `2` vectors, `3` graph, `4` payloads, `5` text. Pages are written in collection-id order and each starts at a 64-byte-aligned offset. Each record's CRC covers only the page body; the record itself (kind, collection id, offset, length, CRC) is covered by the page-table checksum in the header. A collection is loaded only when all five of its pages are present, valid and consistent with each other.
 
 ### Page contents
 
@@ -70,7 +83,18 @@ HNSW adjacency pages are the authoritative graph on open: the stored per-layer n
 
 ## Write-ahead log
 
-The WAL begins with a 16-byte header: magic `FAROWAL1`, version `1`, and CRC32C of the first 12 bytes. Each record is framed as:
+The WAL begins with a 32-byte header (version 2):
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | Magic `FAROWAL1` |
+| 8 | 4 | Version (`2`) |
+| 12 | 4 | Reserved (zero) |
+| 16 | 8 | Generation of the checkpoint these records apply to |
+| 24 | 4 | CRC32C over bytes `[0,24)` |
+| 28 | 4 | Reserved (zero) |
+
+A version 1 log (16-byte header: magic, version `1`, CRC32C of the first 12 bytes) is still read as generation 0. Each record is framed as:
 
 | Field | Size | Meaning |
 | --- | --- | --- |
@@ -88,21 +112,48 @@ Record types:
 | `3` | Collection id + internal id of a deleted node |
 | `4` | Collection id (delete collection) |
 
-Records are self-contained: an upsert carries the complete vector, payload and key, so replaying any prefix of well-formed records yields a consistent prefix of committed operations. A partial frame, a length that runs past the end of the file, or a CRC mismatch marks a torn tail. The scan stops there; every earlier record is replayed in order, and the file is truncated to the last valid frame before new writes are appended. A CRC-valid but structurally malformed payload also stops replay at that record — later records are never applied out of order. An invalid WAL header is damage to the log itself: strict mode raises `FaroCorruptionException` without touching the file; salvage mode copies it to `<path>.wal.corrupt` and reports it before starting a fresh log.
+Records are self-contained: an upsert carries the complete vector, payload and key, so replaying any prefix of well-formed records yields a consistent prefix of committed operations.
+
+### Torn tail versus damage in the middle of the log
+
+The scan stops at the first frame with a partial header, a length that runs past the end of the file, or a CRC mismatch. What happens next depends on what follows that frame:
+
+- **Torn tail.** No CRC-valid frame starts anywhere after the bad one. A crash can only cut the end of the log, so the incomplete record was never acknowledged as durable. Every earlier record is replayed, the file is truncated to the last valid frame, and `RecoveryReport` gets a `TornTail` entry with the offset and the number of bytes dropped. This happens in both recovery modes.
+- **Mid-log damage.** A CRC-valid frame starts somewhere after the bad one, so committed records sit behind the damage. Strict mode raises `FaroCorruptionException` and leaves the file untouched. Salvage mode copies the log to `<path>.wal.corrupt`, reports a `Corruption` entry, replays the prefix and truncates the log at the damage so new records are not appended behind it.
+
+The search for a later frame tests every byte offset (the damaged frame's own length cannot be trusted). A candidate needs a known record type, a length that fits, and either the end of the file or another plausible frame header right after it before its CRC is computed, which keeps the search close to linear.
+
+One caveat applies to `Batched` and `None` mode after a power loss (not a process crash): the operating system may persist the unsynced end of the log out of order, which can look like mid-log damage. Strict open then refuses, and salvage keeps the prefix that was synced.
+
+A CRC-valid but structurally malformed record (or a collection create that conflicts with an existing collection) is treated the same way as mid-log damage: strict mode raises `FaroCorruptionException` without touching the file; salvage keeps the records before it, copies the log to `<path>.wal.corrupt` and cuts it there. Later records are never applied out of order.
+
+An invalid WAL header is damage to the log itself: strict mode raises `FaroCorruptionException` without touching the file; salvage mode copies it to `<path>.wal.corrupt` and reports it before starting a fresh log. A file shorter than its header is a torn header (a crash while the log was being created or reset): it is reported as `TornTail` and replaced by a fresh log.
+
+### Checkpoint generations
+
+Each checkpoint stores a generation number, and the WAL header stores the generation of the checkpoint its records apply to. On open:
+
+| WAL generation | Meaning | Action |
+| --- | --- | --- |
+| equal to the checkpoint's | normal | replay |
+| older | a crash after the new checkpoint was renamed into place but before the log was reset; every record is already in the checkpoint | ignore the log, reset it to the checkpoint's generation, report a `StaleLog` entry (both modes) |
+| newer | the log belongs to a checkpoint that is not this file (for example an older backup restored next to a newer log) | strict: `FaroCorruptionException`, file untouched; salvage: copy to `<path>.wal.corrupt`, report, start a fresh log |
+
+Replaying a collection create for a collection that already exists with the same id and name is a no-op, and replaying a collection delete for a missing id is a no-op, as a second safety net.
 
 ## Durability modes
 
 | Mode | Behaviour |
 | --- | --- |
-| `Always` | `fsync` after every WAL record; slowest, strongest guarantee |
-| `Batched` | `fsync` at every commit group (explicit `Flush`, dispose, checkpoint, end of `UpsertBatch`) plus a periodic interval of 256 records — default |
-| `None` | no `fsync`; records stay in the FileStream buffer and OS page cache, so recent commits are lost on a process crash (`FailFast`/`kill`) as well as power loss |
+| `Always` | `fsync` after every WAL record. Every acknowledged record survives a process crash and a power loss. |
+| `Batched` (default) | Every record is written to the operating system before the call returns, so every acknowledged record survives a process crash (`kill -9`, `FailFast`, an OOM kill). `fsync` runs at every commit group (explicit `Flush`, dispose, checkpoint, end of `UpsertBatch`) and every 256 records; a power loss can drop records written since the last `fsync`. This matches SQLite's `synchronous=NORMAL`. |
+| `None` | No `fsync`, and records stay in the 64 KB `FileStream` buffer until it fills. A process crash or power loss can lose recent commits. No guarantee. |
 
 `Flush()` and `FlushAsync()` force a durable flush in `Batched` mode; they are no-ops in `None` mode and redundant in `Always` mode. `UpsertBatch` is a commit group: it flushes when it returns, so a process crash afterwards cannot lose records still buffered by the `FileStream`.
 
 ## Checkpointing
 
-`FaroDb.Checkpoint()` collects the current state of every materialised collection, writes all pages to `<path>.tmp`, flushes it to disk, then atomically replaces the main file (`File.Move(..., overwrite: true)`). The WAL is reset only after the rename is durable. The old memory map is released before the replace and a new one is created afterwards; mapped vector slices are rebound to it. Reads (`Search`, `HybridSearch`, `GetByFilter`, `TryGet`, ...) hold the database read gate for their duration, so they are safe to run concurrently with a checkpoint: the checkpoint's write gate waits for in-flight reads before releasing the mapping.
+`FaroDb.Checkpoint()` collects the current state of every collection, writes all pages to `<path>.tmp` with the next generation number, flushes it to disk, then atomically replaces the main file (`File.Move(..., overwrite: true)`). Only then is the WAL reset, and its new header carries the same generation. A crash between the rename and the reset leaves a log with the previous generation, which the next open ignores (see "Checkpoint generations"). .NET has no portable way to `fsync` a directory, so on Linux a power loss right after the rename can still lose the rename itself; the generation check then reports the newer log as corruption instead of replaying it onto the wrong checkpoint. The old memory map is released before the replace and a new one is created afterwards; mapped vector slices are rebound to it. Reads (`Search`, `HybridSearch`, `GetByFilter`, `TryGet`, ...) hold the database read gate for their duration, so they are safe to run concurrently with a checkpoint: the checkpoint's write gate waits for in-flight reads before releasing the mapping.
 
 ## In-memory mode
 

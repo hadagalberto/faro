@@ -8,17 +8,22 @@ internal sealed class CheckpointData
 {
     internal CheckpointData(
         ulong databaseId,
+        ulong generation,
         Dictionary<int, CollectionDefinition> definitions,
         Dictionary<int, PersistedNode[]> nodes,
         Dictionary<int, PersistedRecord[]> records)
     {
         DatabaseId = databaseId;
+        Generation = generation;
         Definitions = definitions;
         Nodes = nodes;
         Records = records;
     }
 
     internal ulong DatabaseId { get; }
+
+    /// <summary>Checkpoint generation; the WAL header must carry the same value to be replayed.</summary>
+    internal ulong Generation { get; }
     internal Dictionary<int, CollectionDefinition> Definitions { get; }
     internal Dictionary<int, PersistedNode[]> Nodes { get; }
     internal Dictionary<int, PersistedRecord[]> Records { get; }
@@ -39,7 +44,8 @@ internal static class Checkpoint
     private const int HeaderSize = 128;
     private const int PageRecordSize = 32;
     private const int Alignment = 64;
-    private const uint Version = 1;
+    private const uint Version = 2;
+    private const uint VersionWithoutTableChecksum = 1;
     private const byte PageCollectionDef = 1;
     private const byte PageVector = 2;
     private const byte PageGraph = 3;
@@ -51,8 +57,10 @@ internal static class Checkpoint
     internal static void Write(
         string path,
         ulong databaseId,
+        ulong generation,
         CollectionState[] collections,
-        IReadOnlyDictionary<int, Bm25Snapshot> textSnapshots)
+        IReadOnlyDictionary<int, Bm25Snapshot> textSnapshots,
+        Action? afterRename = null)
     {
         var pages = new List<(byte Kind, int CollectionId, byte[] Data)>();
         foreach (CollectionState collection in collections)
@@ -140,7 +148,9 @@ internal static class Checkpoint
             Magic.CopyTo(header, 0);
             BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(4, 4), Version);
             BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8, 4), HeaderSize);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(12, 4), Crc32C.Compute(table));
             BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(16, 8), databaseId);
+            BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(24, 8), generation);
             BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(32, 8), (ulong)pageTableOffset);
             BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(40, 4), (uint)pages.Count);
             BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(44, 4), (uint)collections.Length);
@@ -159,32 +169,38 @@ internal static class Checkpoint
         }
 
         File.Move(temporary, path, overwrite: true);
+        afterRename?.Invoke();
+    }
+
+    /// <summary>Validated header fields and the raw page table.</summary>
+    private sealed class Layout
+    {
+        internal ulong DatabaseId { get; init; }
+        internal ulong Generation { get; init; }
+        internal int CollectionCount { get; init; }
+        internal long TableOffset { get; init; }
+        internal byte[] Table { get; init; } = [];
+        internal int PageCount => Table.Length / PageRecordSize;
     }
 
     /// <summary>
-    /// Reads and validates a checkpoint file. Pages are read individually with <see cref="long"/>
-    /// offsets so files larger than 2 GB can be opened. A missing file yields empty state; a bad
-    /// header is an <see cref="InvalidDataException"/>; a damaged page is
-    /// <see cref="FaroCorruptionException"/> unless salvage was explicitly requested.
+    /// Validates the header and loads the page table. A bad header is
+    /// <see cref="InvalidDataException"/>; a page table whose checksum (format version 2) does not
+    /// match is corruption: strict recovery throws, salvage reports it and continues with the
+    /// structural checks of <see cref="Read"/> as the only safety net.
     /// </summary>
-    internal static CheckpointData Read(string path, CheckpointRecovery recovery, CorruptionReport report)
+    private static Layout ReadLayout(
+        FileStream stream, long fileLength, CheckpointRecovery recovery, CorruptionReport report)
     {
-        if (!File.Exists(path))
-        {
-            return new CheckpointData(0, [], [], []);
-        }
-
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
-            bufferSize: 1, FileOptions.RandomAccess);
-        long fileLength = stream.Length;
         if (fileLength < HeaderSize)
         {
             throw new InvalidDataException("not a supported Faro checkpoint (bad header or version)");
         }
 
         byte[] header = ReadRange(stream, 0, HeaderSize, fileLength, "checkpoint header");
+        uint version = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(4, 4));
         if (!header.AsSpan(0, Magic.Length).SequenceEqual(Magic) ||
-            BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(4, 4)) != Version ||
+            (version != Version && version != VersionWithoutTableChecksum) ||
             BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(8, 4)) != HeaderSize ||
             BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(64, 4)) != Crc32C.Compute(header.AsSpan(0, 64)))
         {
@@ -194,39 +210,99 @@ internal static class Checkpoint
         long tableOffset = BinaryPrimitives.ReadInt64LittleEndian(header.AsSpan(32, 8));
         long pageCount64 = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(40, 4));
         if (tableOffset < HeaderSize || tableOffset > fileLength ||
-            pageCount64 > (fileLength - tableOffset) / PageRecordSize || pageCount64 > int.MaxValue)
+            pageCount64 > (fileLength - tableOffset) / PageRecordSize ||
+            pageCount64 * PageRecordSize > int.MaxValue)
         {
-            throw new InvalidDataException("invalid checkpoint page table");
-        }
-
-        int pageCount = (int)pageCount64;
-        long tableBytes = (long)pageCount * PageRecordSize;
-        if (tableBytes > int.MaxValue)
-        {
-            // Reachable only from a forged header (a page table larger than 2 GB). Fail as an
+            // A page table larger than 2 GB is reachable only from a forged header. Fail as an
             // invalid table rather than letting checked arithmetic surface as OverflowException.
             throw new InvalidDataException("invalid checkpoint page table");
         }
 
-        byte[] table = ReadRange(stream, tableOffset, (int)tableBytes, fileLength, "page table");
+        int tableBytes = (int)(pageCount64 * PageRecordSize);
+        byte[] table = ReadRange(stream, tableOffset, tableBytes, fileLength, "page table");
+        if (version == Version &&
+            BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(12, 4)) != Crc32C.Compute(table))
+        {
+            // Improvement item 2: the page-table entries (kind, collection id, offset, length,
+            // page CRC) used to be trusted blindly; one flipped kind byte dropped a collection.
+            Corrupt(0, -1, tableOffset, tableBytes, "page table checksum mismatch", recovery, report);
+        }
 
-        var definitions = new Dictionary<int, CollectionDefinition>();
-        var vectors = new Dictionary<int, List<PersistedNode>>();
-        var graph = new Dictionary<int, List<(int Id, int[][] Neighbors, int[][] Backbone)>>();
-        var records = new Dictionary<int, PersistedRecord[]>();
+        return new Layout
+        {
+            DatabaseId = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(16, 8)),
+            Generation = version == Version ? BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(24, 8)) : 0,
+            CollectionCount = (int)Math.Min(int.MaxValue, BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(44, 4))),
+            TableOffset = tableOffset,
+            Table = table,
+        };
+    }
 
-        for (int i = 0; i < pageCount; i++)
+    /// <summary>Everything one collection's pages contributed while reading.</summary>
+    private sealed class CollectionPages
+    {
+        internal CollectionDefinition? Definition { get; set; }
+        internal List<PersistedNode>? Vectors { get; set; }
+        internal List<(int Id, int[][] Neighbors, int[][] Backbone)>? Graph { get; set; }
+        internal PersistedRecord[]? Records { get; set; }
+        internal bool HasText { get; set; }
+        internal bool Damaged { get; set; }
+    }
+
+    /// <summary>
+    /// Reads and validates a checkpoint file. Pages are read individually with <see cref="long"/>
+    /// offsets so files larger than 2 GB can be opened. A missing file yields empty state; a bad
+    /// header is an <see cref="InvalidDataException"/>; anything else that is damaged or
+    /// inconsistent is <see cref="FaroCorruptionException"/> unless salvage was explicitly
+    /// requested, in which case the affected collection is skipped as a whole and reported.
+    /// </summary>
+    internal static CheckpointData Read(string path, CheckpointRecovery recovery, CorruptionReport report)
+    {
+        if (!File.Exists(path))
+        {
+            return new CheckpointData(0, 0, [], [], []);
+        }
+
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
+            bufferSize: 1, FileOptions.RandomAccess);
+        long fileLength = stream.Length;
+        Layout layout = ReadLayout(stream, fileLength, recovery, report);
+
+        var collections = new SortedDictionary<int, CollectionPages>();
+        var seenPages = new HashSet<(byte Kind, int CollectionId)>();
+        for (int i = 0; i < layout.PageCount; i++)
         {
             int entry = i * PageRecordSize;
-            byte kind = table[entry];
-            int collectionId = BinaryPrimitives.ReadInt32LittleEndian(table.AsSpan(entry + 4, 4));
-            long offset = BinaryPrimitives.ReadInt64LittleEndian(table.AsSpan(entry + 8, 8));
-            long length = BinaryPrimitives.ReadInt64LittleEndian(table.AsSpan(entry + 16, 8));
-            uint checksum = BinaryPrimitives.ReadUInt32LittleEndian(table.AsSpan(entry + 24, 4));
+            byte kind = layout.Table[entry];
+            int collectionId = BinaryPrimitives.ReadInt32LittleEndian(layout.Table.AsSpan(entry + 4, 4));
+            long offset = BinaryPrimitives.ReadInt64LittleEndian(layout.Table.AsSpan(entry + 8, 8));
+            long length = BinaryPrimitives.ReadInt64LittleEndian(layout.Table.AsSpan(entry + 16, 8));
+            uint checksum = BinaryPrimitives.ReadUInt32LittleEndian(layout.Table.AsSpan(entry + 24, 4));
+
+            if (!collections.TryGetValue(collectionId, out CollectionPages? pages))
+            {
+                pages = new CollectionPages();
+                collections[collectionId] = pages;
+            }
+
+            if (kind is < PageCollectionDef or > PageText)
+            {
+                pages.Damaged = true;
+                Corrupt(kind, collectionId, offset, length, "unknown page kind", recovery, report);
+                continue;
+            }
+
+            if (!seenPages.Add((kind, collectionId)))
+            {
+                pages.Damaged = true;
+                Corrupt(kind, collectionId, offset, length, "duplicate page for this collection", recovery, report);
+                continue;
+            }
 
             bool outOfBounds = length < 0 || length > int.MaxValue || offset < HeaderSize || offset > fileLength - length;
             if (outOfBounds)
             {
+                pages.Damaged = true;
                 Corrupt(kind, collectionId, offset, length, "page lies outside the checkpoint file", recovery, report);
                 continue;
             }
@@ -238,12 +314,14 @@ internal static class Checkpoint
             }
             catch (InvalidDataException error)
             {
+                pages.Damaged = true;
                 Corrupt(kind, collectionId, offset, length, "page is truncated: " + error.Message, recovery, report);
                 continue;
             }
 
             if (Crc32C.Compute(page) != checksum)
             {
+                pages.Damaged = true;
                 Corrupt(kind, collectionId, offset, length, "bad CRC32C checksum", recovery, report);
                 continue;
             }
@@ -255,75 +333,195 @@ internal static class Checkpoint
                 {
                     case PageCollectionDef:
                         CollectionDefinition definition = CollectionDefinition.Read(reader);
-                        definitions[definition.Id] = definition;
+                        if (definition.Id != collectionId)
+                        {
+                            throw new InvalidDataException(
+                                $"definition id {definition.Id} does not match page-table collection id {collectionId}");
+                        }
+
+                        pages.Definition = definition;
                         break;
 
                     case PageVector:
-                        ReadVectorPage(reader, collectionId, vectors);
+                        pages.Vectors = ReadVectorPage(reader);
                         break;
 
                     case PageGraph:
-                        ReadGraphPage(reader, collectionId, graph);
+                        pages.Graph = ReadGraphPage(reader);
                         break;
 
                     case PagePayload:
-                        ReadPayloadPage(reader, collectionId, records);
+                        pages.Records = ReadPayloadPage(reader);
                         break;
 
-                    case PageText:
+                    default:
                         // Text pages are validated for integrity; BM25 itself is rebuilt from the
                         // typed payloads when a collection is materialised, keeping replay
                         // independent of a user-supplied tokenizer.
+                        pages.HasText = true;
                         break;
                 }
             }
             catch (InvalidDataException error)
             {
+                pages.Damaged = true;
                 Corrupt(kind, collectionId, offset, length, "malformed page: " + error.Message, recovery, report);
             }
         }
 
-        var nodes = new Dictionary<int, PersistedNode[]>();
-        foreach ((int id, CollectionDefinition definition) in definitions)
+        if (layout.CollectionCount != collections.Count)
         {
-            if (!vectors.TryGetValue(id, out List<PersistedNode>? vectorNodes) ||
-                !graph.TryGetValue(id, out List<(int, int[][], int[][])>? graphNodes))
+            Corrupt(0, -1, layout.TableOffset, layout.PageCount * (long)PageRecordSize,
+                $"header declares {layout.CollectionCount} collection(s) but the page table references {collections.Count}",
+                recovery, report);
+        }
+
+        var definitions = new Dictionary<int, CollectionDefinition>();
+        var nodes = new Dictionary<int, PersistedNode[]>();
+        var records = new Dictionary<int, PersistedRecord[]>();
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach ((int id, CollectionPages pages) in collections)
+        {
+            if (pages.Damaged)
             {
+                continue; // already reported; salvage drops the whole collection, never part of it
+            }
+
+            string? problem = MissingPage(pages);
+            byte problemKind = problem is null ? (byte)0 : FirstMissingKind(pages);
+            if (problem is null && !names.Add(pages.Definition!.Name))
+            {
+                problem = $"duplicate collection name '{pages.Definition.Name}'";
+                problemKind = PageCollectionDef;
+            }
+
+            PersistedNode[]? joined = null;
+            if (problem is null)
+            {
+                (joined, problem) = Join(pages.Definition!, pages.Vectors!, pages.Graph!);
+                problemKind = PageGraph;
+            }
+
+            if (problem is null)
+            {
+                problem = ValidateRecords(joined!, pages.Records!);
+                problemKind = PagePayload;
+            }
+
+            if (problem is not null)
+            {
+                Corrupt(problemKind, id, 0, 0, problem, recovery, report);
                 continue;
             }
 
-            var topology = graphNodes.ToDictionary(
-                static x => x.Item1,
-                static x => (x.Item2, x.Item3));
-            var joined = new List<PersistedNode>(vectorNodes.Count);
-            foreach (PersistedNode node in vectorNodes)
-            {
-                if (!topology.TryGetValue(node.Id, out (int[][] Neighbors, int[][] Backbone) links) ||
-                    node.Vector.Length != ExpectedVectorBytes(definition))
-                {
-                    continue;
-                }
-
-                joined.Add(new PersistedNode(
-                    node.Id, node.Level, node.Deleted, node.Vector, links.Neighbors, links.Backbone));
-            }
-
-            nodes[id] = joined.ToArray();
+            definitions[id] = pages.Definition!;
+            nodes[id] = joined!;
+            records[id] = pages.Records!;
         }
 
-        return new CheckpointData(
-            BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(16, 8)),
-            definitions,
-            nodes,
-            records);
+        return new CheckpointData(layout.DatabaseId, layout.Generation, definitions, nodes, records);
+    }
+
+    /// <summary>Improvement item 2: a collection loads only when all five of its pages are present.</summary>
+    private static string? MissingPage(CollectionPages pages) =>
+        pages.Definition is null ? "page table has pages for this collection but no definition page"
+        : pages.Vectors is null ? "collection has no vector page"
+        : pages.Graph is null ? "collection has no graph page"
+        : pages.Records is null ? "collection has no payload page"
+        : !pages.HasText ? "collection has no text page"
+        : null;
+
+    private static byte FirstMissingKind(CollectionPages pages) =>
+        pages.Definition is null ? PageCollectionDef
+        : pages.Vectors is null ? PageVector
+        : pages.Graph is null ? PageGraph
+        : pages.Records is null ? PagePayload
+        : PageText;
+
+    /// <summary>Joins vector and graph pages; every node must appear exactly once in both with the right vector size.</summary>
+    private static (PersistedNode[]? Nodes, string? Problem) Join(
+        CollectionDefinition definition,
+        List<PersistedNode> vectorNodes,
+        List<(int Id, int[][] Neighbors, int[][] Backbone)> graphNodes)
+    {
+        if (vectorNodes.Count != graphNodes.Count)
+        {
+            return (null, $"vector page has {vectorNodes.Count} nodes but graph page has {graphNodes.Count}");
+        }
+
+        var topology = new Dictionary<int, (int[][] Neighbors, int[][] Backbone)>(graphNodes.Count);
+        foreach ((int id, int[][] neighbors, int[][] backbone) in graphNodes)
+        {
+            if (!topology.TryAdd(id, (neighbors, backbone)))
+            {
+                return (null, $"graph page lists node {id} twice");
+            }
+        }
+
+        int expectedBytes = ExpectedVectorBytes(definition);
+        var joined = new PersistedNode[vectorNodes.Count];
+        var ids = new HashSet<int>();
+        for (int i = 0; i < vectorNodes.Count; i++)
+        {
+            PersistedNode node = vectorNodes[i];
+            if (!ids.Add(node.Id))
+            {
+                return (null, $"vector page lists node {node.Id} twice");
+            }
+
+            if (!topology.TryGetValue(node.Id, out (int[][] Neighbors, int[][] Backbone) links))
+            {
+                return (null, $"node {node.Id} has a vector but no graph entry");
+            }
+
+            if (node.Vector.Length != expectedBytes)
+            {
+                return (null, $"node {node.Id} vector is {node.Vector.Length} bytes, expected {expectedBytes}");
+            }
+
+            joined[i] = new PersistedNode(node.Id, node.Level, node.Deleted, node.Vector, links.Neighbors, links.Backbone);
+        }
+
+        return (joined, null);
+    }
+
+    /// <summary>Every payload record must belong to a distinct live node and carry a distinct key.</summary>
+    private static string? ValidateRecords(PersistedNode[] nodes, PersistedRecord[] records)
+    {
+        var live = new HashSet<int>();
+        foreach (PersistedNode node in nodes)
+        {
+            if (!node.Deleted)
+            {
+                live.Add(node.Id);
+            }
+        }
+
+        var owners = new HashSet<int>();
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (PersistedRecord record in records)
+        {
+            if (!live.Contains(record.InternalId))
+            {
+                return $"payload record for internal id {record.InternalId} has no live node";
+            }
+
+            if (!owners.Add(record.InternalId) || !keys.Add(record.KeyToken))
+            {
+                return $"duplicate payload record for internal id {record.InternalId}";
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
     /// Locates every stored vector blob in the checkpoint file. The returned offsets are absolute
     /// file positions and are used to index directly into the memory-mapped vector pages.
+    /// Called only after <see cref="Read"/> accepted the same file.
     /// </summary>
     internal static Dictionary<int, Dictionary<int, long>> ReadVectorOffsets(
-        string path, CheckpointRecovery recovery, CorruptionReport report)
+        string path, CheckpointRecovery recovery, CorruptionReport report, IReadOnlySet<int>? collectionIds = null)
     {
         var result = new Dictionary<int, Dictionary<int, long>>();
         if (!File.Exists(path))
@@ -339,43 +537,25 @@ internal static class Checkpoint
             return result;
         }
 
-        byte[] header = ReadRange(stream, 0, HeaderSize, fileLength, "checkpoint header");
-        if (!header.AsSpan(0, Magic.Length).SequenceEqual(Magic) ||
-            BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(4, 4)) != Version ||
-            BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(8, 4)) != HeaderSize ||
-            BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(64, 4)) != Crc32C.Compute(header.AsSpan(0, 64)))
-        {
-            return result;
-        }
-
-        long tableOffset = BinaryPrimitives.ReadInt64LittleEndian(header.AsSpan(32, 8));
-        long pageCount64 = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(40, 4));
-        if (tableOffset < HeaderSize || tableOffset > fileLength ||
-            pageCount64 > (fileLength - tableOffset) / PageRecordSize || pageCount64 > int.MaxValue)
-        {
-            return result;
-        }
-
-        // Mirrors Checkpoint.Read: a forged page table larger than 2 GB is invalid data, never a
-        // checked-arithmetic overflow. (Read has already validated the header by this point.)
-        if ((long)pageCount64 * PageRecordSize > int.MaxValue)
-        {
-            return result;
-        }
-
-        byte[] table = ReadRange(stream, tableOffset, (int)(pageCount64 * PageRecordSize), fileLength, "page table");
-        for (int i = 0; i < (int)pageCount64; i++)
+        // Read already reported anything wrong with this file; do not report it twice.
+        Layout layout = ReadLayout(stream, fileLength, CheckpointRecovery.Salvage, new CorruptionReport());
+        for (int i = 0; i < layout.PageCount; i++)
         {
             int entry = i * PageRecordSize;
-            if (table[entry] != PageVector)
+            if (layout.Table[entry] != PageVector)
             {
                 continue;
             }
 
-            int collectionId = BinaryPrimitives.ReadInt32LittleEndian(table.AsSpan(entry + 4, 4));
-            long offset = BinaryPrimitives.ReadInt64LittleEndian(table.AsSpan(entry + 8, 8));
-            long length = BinaryPrimitives.ReadInt64LittleEndian(table.AsSpan(entry + 16, 8));
-            uint checksum = BinaryPrimitives.ReadUInt32LittleEndian(table.AsSpan(entry + 24, 4));
+            int collectionId = BinaryPrimitives.ReadInt32LittleEndian(layout.Table.AsSpan(entry + 4, 4));
+            if (collectionIds is not null && !collectionIds.Contains(collectionId))
+            {
+                continue; // a collection Read rejected (salvage) was already reported
+            }
+
+            long offset = BinaryPrimitives.ReadInt64LittleEndian(layout.Table.AsSpan(entry + 8, 8));
+            long length = BinaryPrimitives.ReadInt64LittleEndian(layout.Table.AsSpan(entry + 16, 8));
+            uint checksum = BinaryPrimitives.ReadUInt32LittleEndian(layout.Table.AsSpan(entry + 24, 4));
             if (length < 0 || length > int.MaxValue || offset < HeaderSize || offset > fileLength - length)
             {
                 Corrupt(PageVector, collectionId, offset, length, "page lies outside the checkpoint file", recovery, report);
@@ -487,7 +667,7 @@ internal static class Checkpoint
             ? BitVectors.WordsFor(definition.Dimensions) * sizeof(ulong)
             : definition.Dimensions * sizeof(float);
 
-    private static void ReadVectorPage(ByteReader reader, int collectionId, Dictionary<int, List<PersistedNode>> into)
+    private static List<PersistedNode> ReadVectorPage(ByteReader reader)
     {
         int count = reader.ReadInt32();
         if (count < 0 || count > 50_000_000)
@@ -510,13 +690,10 @@ internal static class Checkpoint
             nodes.Add(new PersistedNode(id, level, isDeleted, vector, [], []));
         }
 
-        into[collectionId] = nodes;
+        return nodes;
     }
 
-    private static void ReadGraphPage(
-        ByteReader reader,
-        int collectionId,
-        Dictionary<int, List<(int Id, int[][] Neighbors, int[][] Backbone)>> into)
+    private static List<(int Id, int[][] Neighbors, int[][] Backbone)> ReadGraphPage(ByteReader reader)
     {
         int count = reader.ReadInt32();
         if (count < 0 || count > 50_000_000)
@@ -533,7 +710,7 @@ internal static class Checkpoint
             result.Add((id, neighbors, backbone));
         }
 
-        into[collectionId] = result;
+        return result;
     }
 
     private static int[][] ReadLayers(ByteReader reader)
@@ -563,7 +740,7 @@ internal static class Checkpoint
         return result;
     }
 
-    private static void ReadPayloadPage(ByteReader reader, int collectionId, Dictionary<int, PersistedRecord[]> into)
+    private static PersistedRecord[] ReadPayloadPage(ByteReader reader)
     {
         int count = reader.ReadInt32();
         if (count < 0 || count > 50_000_000)
@@ -577,7 +754,7 @@ internal static class Checkpoint
             records[i] = PersistedRecord.Read(reader);
         }
 
-        into[collectionId] = records;
+        return records;
     }
 
     private static long Align(long value) => (value + Alignment - 1) & ~(Alignment - 1L);

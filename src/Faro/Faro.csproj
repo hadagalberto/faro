@@ -14,6 +14,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Faro.Tests" />
     <InternalsVisibleTo Include="Faro.RecallTests" />
+    <InternalsVisibleTo Include="Faro.CrashWorker" />
   </ItemGroup>
 
 </Project>

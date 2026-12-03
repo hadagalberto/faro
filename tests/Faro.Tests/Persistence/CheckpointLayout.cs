@@ -13,6 +13,20 @@ internal static class CheckpointLayout
     internal const int HeaderSize = 128;
     internal const int PageRecordSize = 32;
 
+    /// <summary>
+    /// Recomputes the documented checksums after a test edits the page table on purpose: the
+    /// page-table CRC32C at header offset 12 (format version 2) and the header CRC32C at offset 64
+    /// over bytes [0,64).
+    /// </summary>
+    internal static void Reseal(byte[] file)
+    {
+        long tableOffset = BinaryPrimitives.ReadInt64LittleEndian(file.AsSpan(32, 8));
+        int count = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(file.AsSpan(40, 4)));
+        ReadOnlySpan<byte> table = file.AsSpan(checked((int)tableOffset), count * PageRecordSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(12, 4), Faro.Persistence.Crc32C.Compute(table));
+        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(64, 4), Faro.Persistence.Crc32C.Compute(file.AsSpan(0, 64)));
+    }
+
     internal static CheckpointPage[] Pages(byte[] file)
     {
         if (file.Length < HeaderSize)

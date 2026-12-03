@@ -9,8 +9,10 @@ public sealed class FaroOptions
     public Durability Durability { get; set; } = Durability.Batched;
 
     /// <summary>
-    /// When <see langword="true"/>, a torn WAL tail is truncated so new records can be appended.
-    /// Defaults to <see langword="true"/>.
+    /// When <see langword="true"/> (the default), a torn WAL tail is truncated while the database
+    /// opens. When <see langword="false"/>, the open leaves those bytes on disk, and they are cut
+    /// just before the first new record is appended, so new records never sit behind a damaged tail.
+    /// Either way the torn tail is listed on <see cref="FaroDb.RecoveryReport"/>.
     /// </summary>
     public bool TruncateTornTail { get; set; } = true;
 

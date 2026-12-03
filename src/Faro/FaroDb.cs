@@ -32,6 +32,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
     private MappedVectorRegion? _mapped;
     private WalFile? _wal;
     private readonly CorruptionReport _recoveryReport = new();
+    private ulong _generation;
     private bool _disposed;
 
     private FaroDb(string? path, FaroOptions options, bool inMemory)
@@ -46,26 +47,34 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         }
 
         CheckpointData checkpoint = Faro.Persistence.Checkpoint.Read(path!, options.Recovery, _recoveryReport);
+        _generation = checkpoint.Generation;
         foreach ((int id, CollectionDefinition definition) in checkpoint.Definitions)
         {
-            _state.Add(definition);
-            if (checkpoint.Nodes.TryGetValue(id, out PersistedNode[]? nodes) &&
-                checkpoint.Records.TryGetValue(id, out PersistedRecord[]? records))
-            {
-                _state.TryGet(id, out CollectionState? state);
-                state!.ReplaceAll(nodes, records);
-            }
+            // Checkpoint.Read only returns collections whose definition, vector, graph, payload and
+            // text pages were all present and consistent (improvement item 2).
+            CollectionState state = _state.Add(definition);
+            state.ReplaceAll(checkpoint.Nodes[id], checkpoint.Records[id]);
         }
 
-        _wal = new WalFile(
-            path! + WalFile.Suffix, options.Durability, options.TruncateTornTail,
-            options.Recovery, _recoveryReport);
-        Replay(_wal.Replay);
+        string walPath = path! + WalFile.Suffix;
+        WalReplay replay = WalFile.Scan(
+            walPath, options.TruncateTornTail, options.Recovery, _recoveryReport, _generation);
+        long unapplied = Replay(replay, options.Recovery);
+        if (unapplied >= 0)
+        {
+            // Salvage only (strict recovery threw): keep the applied prefix and cut the log at the
+            // record that could not be applied, so later appends are not hidden behind it.
+            WalFile.DiscardFrom(walPath, unapplied, options.TruncateTornTail);
+            replay.ValidLength = unapplied;
+        }
+
+        _wal = new WalFile(walPath, options.Durability, replay, _generation);
 
         if (File.Exists(path!) && new FileInfo(path!).Length > 0)
         {
             _mapped = new MappedVectorRegion(path!);
-            _vectorOffsets = Faro.Persistence.Checkpoint.ReadVectorOffsets(path!, options.Recovery, _recoveryReport);
+            _vectorOffsets = Faro.Persistence.Checkpoint.ReadVectorOffsets(
+                path!, options.Recovery, _recoveryReport, checkpoint.Definitions.Keys.ToHashSet());
             foreach ((int collectionId, int nodeId) in _walUpdatedNodes)
             {
                 if (_vectorOffsets.TryGetValue(collectionId, out Dictionary<int, long>? offsets))
@@ -86,8 +95,11 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
     public FaroOptions Options { get; }
 
     /// <summary>
-    /// Damage found while opening. Only populated for <see cref="CheckpointRecovery.Salvage"/>;
-    /// in the default <see cref="CheckpointRecovery.Fail"/> mode any damage throws instead.
+    /// What recovery found while opening. Damage (<see cref="RecoveryIssueKind.Corruption"/>) is
+    /// listed only in <see cref="CheckpointRecovery.Salvage"/> mode, because the default
+    /// <see cref="CheckpointRecovery.Fail"/> mode throws instead. Expected crash-recovery decisions
+    /// (<see cref="RecoveryIssueKind.TornTail"/>, <see cref="RecoveryIssueKind.StaleLog"/>) are
+    /// listed in both modes.
     /// </summary>
     public CorruptionReport RecoveryReport => _recoveryReport;
 
@@ -354,8 +366,14 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                 _mapped?.Dispose();
                 _mapped = null;
 
-                Faro.Persistence.Checkpoint.Write(Path!, databaseId, _state.Snapshot(), text);
-                _wal.ResetAfterCheckpoint();
+                // Improvement item 4: the new checkpoint and the reset log carry the same, newer
+                // generation. A crash between the rename and the reset leaves a log with the old
+                // generation, which the next open recognises as already checkpointed.
+                ulong generation = _generation + 1;
+                Faro.Persistence.Checkpoint.Write(
+                    Path!, databaseId, generation, _state.Snapshot(), text, TestHooks.AfterCheckpointRename);
+                _generation = generation;
+                _wal.ResetAfterCheckpoint(generation);
 
                 _mapped = new MappedVectorRegion(Path!);
                 _vectorOffsets = Faro.Persistence.Checkpoint.ReadVectorOffsets(
@@ -434,7 +452,11 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         _wal.Append(4, payload);
     }
 
-    private void Replay(WalReplay replay)
+    /// <summary>
+    /// Applies WAL records in order. Returns -1 when every record applied, or the file offset of the
+    /// first record that could not be applied (salvage mode only; strict mode throws).
+    /// </summary>
+    private long Replay(WalReplay replay, CheckpointRecovery recovery)
     {
         foreach (WalRecord record in replay.Records)
         {
@@ -447,7 +469,29 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                     {
                         int id = reader.ReadInt32();
                         CollectionDefinition definition = CollectionDefinition.Read(reader);
-                        if (!_state.TryGet(id, out _))
+                        if (definition.Id != id)
+                        {
+                            throw new InvalidDataException(
+                                $"create record for collection id {id} carries definition id {definition.Id}");
+                        }
+
+                        // Improvement item 4 (second safety net): re-creating a collection that is
+                        // already present with the same id and name is a no-op. A different
+                        // collection under the same name cannot come from a valid log.
+                        if (_state.TryGet(id, out CollectionState? sameId))
+                        {
+                            if (sameId!.Definition.Name != definition.Name)
+                            {
+                                throw new InvalidDataException(
+                                    $"create record for collection id {id} ('{definition.Name}') conflicts with '{sameId.Definition.Name}'");
+                            }
+                        }
+                        else if (_state.TryGet(definition.Name, out CollectionState? sameName))
+                        {
+                            throw new InvalidDataException(
+                                $"create record for collection '{definition.Name}' (id {id}) conflicts with existing id {sameName!.Definition.Id}");
+                        }
+                        else
                         {
                             _state.Add(definition);
                         }
@@ -483,9 +527,9 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
 
                     case 4:
                     {
-                        // Collection deletion. Upserts replayed before this record for the same id
-                        // are discarded with the collection state; later ones are ignored because
-                        // the id no longer exists.
+                        // Collection deletion (idempotent). Upserts replayed before this record for
+                        // the same id are discarded with the collection state; later ones are
+                        // ignored because the id no longer exists.
                         int collectionId = reader.ReadInt32();
                         _state.Remove(collectionId);
                         break;
@@ -500,11 +544,20 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
             {
                 // A CRC-valid but structurally invalid payload is corruption, not a skipped
                 // record: applying later records would apply operations out of their prefix.
-                _recoveryReport.Add(0, -1, 0, record.Payload.Length,
-                    $"malformed WAL record type {record.Type}: {error.Message}");
-                break;
+                string reason = $"WAL record type {record.Type} at offset {record.Offset} cannot be applied: {error.Message}";
+                _recoveryReport.Add(0, -1, record.Offset, record.Payload.Length + 9L, reason);
+                if (recovery == CheckpointRecovery.Fail)
+                {
+                    throw new FaroCorruptionException(
+                        reason + ". The file was left untouched; open with CheckpointRecovery.Salvage to keep the records before it",
+                        error);
+                }
+
+                return record.Offset;
             }
         }
+
+        return -1;
     }
 
     private void ValidateRequestedDefinition<TKey, TPayload>(string name, CollectionOptions<TPayload> options)
@@ -582,4 +635,11 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
     }
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+
+    /// <summary>Fault-injection points used by the crash tests. Never set outside tests.</summary>
+    internal static class TestHooks
+    {
+        /// <summary>Runs after a new checkpoint has been renamed into place and before the WAL is reset.</summary>
+        internal static Action? AfterCheckpointRename { get; set; }
+    }
 }

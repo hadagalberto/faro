@@ -23,7 +23,9 @@ public class FaroDbTests : PersistenceTestBase
         }
 
         Assert.True(File.Exists(path));
-        Assert.Equal(16, new FileInfo(path + WalFile.Suffix).Length); // WAL header only
+        // WAL header only. Format version 2 (improvement item 4) grew the header from 16 to 32
+        // bytes to carry the checkpoint generation (docs/file-format.md, "Write-ahead log").
+        Assert.Equal(32, new FileInfo(path + WalFile.Suffix).Length);
         Assert.False(File.Exists(path + ".tmp"));
 
         using var reopened = FaroDb.Open(path);

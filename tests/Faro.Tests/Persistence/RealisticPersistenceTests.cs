@@ -86,7 +86,25 @@ public class RealisticPersistenceTests : PersistenceTestBase
             {
                 bytes[checked((int)target)] ^= 0x5A;
                 return bytes;
-            }));
+            }
+            ));
+        }
+
+        // Improvement item 2: the page table itself. Flip the kind byte, a collection-id byte, a
+        // reserved byte and the CRC field of every entry; the old reader trusted kind and id.
+        long tableOffset = BinaryPrimitives.ReadInt64LittleEndian(good.AsSpan(32, 8));
+        for (int entry = 0; entry < pages.Length; entry++)
+        {
+            foreach (int field in new[] { 0, 2, 4, 24 })
+            {
+                long target = tableOffset + entry * CheckpointLayout.PageRecordSize + field;
+                mutations.Add(($"flip-table-{entry}-{field}", bytes =>
+                {
+                    bytes[checked((int)target)] ^= 0x01;
+                    return bytes;
+                }
+                ));
+            }
         }
 
         // Torn writes: truncate around every page boundary and inside the header.
@@ -107,7 +125,8 @@ public class RealisticPersistenceTests : PersistenceTestBase
                 {
                     bytes[checked((int)pageEnd)] ^= 0x5A;
                     return bytes;
-                }));
+                }
+                ));
                 break;
             }
         }
@@ -151,8 +170,8 @@ public class RealisticPersistenceTests : PersistenceTestBase
         // The pre-fix reader called File.ReadAllBytes and checked((int)offset), so any file
         // past 2 GiB could not open. Build a real > 2 GiB file by relocating every page beyond
         // the 2^31 barrier: sparse-extend the file, copy each page to its shifted offset and
-        // patch only the page-table offsets (the table carries no checksum; the header CRC
-        // covers bytes [0,64) only).
+        // patch only the page-table offsets. Since format version 2 (improvement item 2) the page
+        // table has its own CRC32C in the header, so the patched file is resealed per the spec.
         const int Dimensions = 16;
         const int Records = 24;
         const ulong Seed = 0x5EED_0210ul; // mnemonic: "2 GiB" milestone seed, hand-chosen
@@ -183,6 +202,8 @@ public class RealisticPersistenceTests : PersistenceTestBase
             int entry = checked((int)tableOffset) + i * CheckpointLayout.PageRecordSize;
             BinaryPrimitives.WriteInt64LittleEndian(moved.AsSpan(entry + 8, 8), pages[i].Offset + Shift);
         }
+
+        CheckpointLayout.Reseal(moved);
 
         string path = DbPath("huge-sparse.faro");
         int tableEnd = checked((int)pages.Min(p => p.Offset));

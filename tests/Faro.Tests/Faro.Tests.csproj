@@ -13,6 +13,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Faro\Faro.csproj" />
+    <!-- Built (not referenced) so crash tests can launch it as a separate process. -->
+    <ProjectReference Include="..\Faro.CrashWorker\Faro.CrashWorker.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
   <ItemGroup>

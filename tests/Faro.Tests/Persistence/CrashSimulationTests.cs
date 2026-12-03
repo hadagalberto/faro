@@ -42,7 +42,8 @@ public class CrashSimulationTests : PersistenceTestBase
         operations.Add((UpsertCount + 1, 9, true));
         operations.Add((UpsertCount + 2, 99, false));
 
-        var offsets = new List<int> { 0, 8, 16, 17, wal.Length - 1 };
+        // 0..31 cut inside the 32-byte version-2 header (improvement item 4 widened it from 16).
+        var offsets = new List<int> { 0, 8, 16, 17, 31, 32, 33, wal.Length - 1 };
         offsets.AddRange(ends.Select(end => checked((int)end)));
         var random = new Random(0x5EED);
         for (int i = 0; i < 48; i++)
@@ -130,8 +131,11 @@ public class CrashSimulationTests : PersistenceTestBase
     }
 
     [Fact]
-    public void CorruptRecordChecksum_DropsThatRecordAndEverythingAfterIt()
+    public void CorruptRecordChecksum_WithValidRecordsAfter_IsCorruptionNotATornTail()
     {
+        // Improvement item 3: this test used to assert that a flipped byte in the third upsert
+        // silently dropped it and the two valid records after it. That is mid-log corruption, not
+        // a torn tail: strict open must refuse, and salvage keeps the prefix and reports it.
         string path = DbPath();
         using (var db = FaroDb.Open(path))
         {
@@ -149,11 +153,18 @@ public class CrashSimulationTests : PersistenceTestBase
         wal[thirdRecordStart + 12] ^= 0xFF; // flip a byte inside the third upsert's payload
         File.WriteAllBytes(walPath, wal);
 
-        using var reopened = FaroDb.Open(path);
+        Assert.Throws<FaroCorruptionException>(() =>
+        {
+            using var _ = FaroDb.Open(path);
+        });
+        Assert.Equal(wal, File.ReadAllBytes(walPath)); // strict open leaves the log untouched
+
+        using var reopened = FaroDb.OpenWithRecovery(path, null, out CorruptionReport report);
         FaroDbCollection<Doc> recovered = reopened.GetOrCreateCollection("docs", Options());
         Assert.Equal(2, recovered.Count);
         Assert.True(recovered.ContainsKey(0) && recovered.ContainsKey(1));
         Assert.False(recovered.ContainsKey(2));
+        Assert.Contains(report.Issues, issue => issue.Kind == RecoveryIssueKind.Corruption && issue.Offset == ends[2]);
     }
 
     private static HashSet<int> ExpectedKeys(
@@ -186,10 +197,11 @@ public class CrashSimulationTests : PersistenceTestBase
     private static long[] FrameEnds(byte[] wal)
     {
         Assert.Equal("FAROWAL1"u8.ToArray(), wal.AsSpan(0, 8).ToArray());
-        Assert.Equal(1u, BinaryPrimitives.ReadUInt32LittleEndian(wal.AsSpan(8, 4)));
+        // Format version 2 (improvement item 4): 32-byte header carrying the checkpoint generation.
+        Assert.Equal(2u, BinaryPrimitives.ReadUInt32LittleEndian(wal.AsSpan(8, 4)));
 
         var ends = new List<long>();
-        int offset = 16;
+        int offset = 32;
         while (offset < wal.Length)
         {
             int length = BinaryPrimitives.ReadInt32LittleEndian(wal.AsSpan(offset, 4));

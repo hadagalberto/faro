@@ -222,7 +222,19 @@ HybridHit<string>[] hybrid = docs.HybridSearch(queryEmbedding, "ação", k: 10);
 db.Checkpoint();                                      // temp file + atomic rename; resets the WAL
 ```
 
-Open replays the WAL and truncates a torn tail, so a crash leaves a consistent prefix of committed operations. A damaged checkpoint page is never silently treated as absent: open throws `FaroCorruptionException`, and `FaroDb.OpenWithRecovery(path, options, out var report)` opts in to salvaging valid data with a per-page report. Vector pages of the checkpoint are memory-mapped; vectors added after the last checkpoint are held in arrays, and the persisted graph is loaded directly on reopen. Checkpoints are byte-deterministic for the same operation log, and the full byte layout is documented in [docs/file-format.md](docs/file-format.md). Searches hold a read lock, so they are safe while another thread checkpoints the same instance.
+Durability modes, from strongest to fastest:
+
+| Mode | Survives a process crash | Survives power loss / OS crash |
+| --- | --- | --- |
+| `Always` | every acknowledged write | every acknowledged write (fsync per record) |
+| `Batched` (default) | every acknowledged write (each record reaches the OS before the call returns) | writes up to the last fsync: end of `UpsertBatch`, `db.Flush()`, checkpoint, dispose, or every 256 records |
+| `None` | no guarantee (records may sit in a 64 KB buffer) | no guarantee |
+
+`Batched` is the same contract as SQLite's `synchronous=NORMAL`; on the reference machine it costs about 4% of single-upsert throughput over `None` (numbers in [docs/tuning.md](docs/tuning.md#durability)).
+
+Open replays the WAL. An incomplete record at the very end (a crash during an append) is dropped and listed on `db.RecoveryReport` as a `TornTail`. Damage anywhere else is never silently skipped: a bad WAL frame followed by valid frames, a checkpoint page with a bad checksum and a damaged page table all make open throw `FaroCorruptionException` and leave the files untouched. `FaroDb.OpenWithRecovery(path, options, out var report)` opts in to salvaging the valid data; it keeps a `.wal.corrupt` copy of a damaged log and lists every skipped region in the report. Checkpoint and log carry a generation number, so a crash between installing a checkpoint and resetting the log is recognised (`StaleLog`) and the old log is not replayed twice.
+
+Vector pages of the checkpoint are memory-mapped; vectors added after the last checkpoint are held in arrays, and the persisted graph is loaded directly on reopen. The full byte layout is documented in [docs/file-format.md](docs/file-format.md). A checkpoint takes the database write lock, so searches and writes from other threads are safe during it: they wait until it finishes.
 
 ## Distances
 

@@ -332,7 +332,8 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Writes a fresh checkpoint, atomically replaces the main file and resets the WAL.
-    /// Not available in in-memory mode. Do not search while checkpointing.
+    /// Not available in in-memory mode. Takes the database write lock: searches and writes from
+    /// other threads are safe and wait until the checkpoint finishes.
     /// </summary>
     /// <exception cref="InvalidOperationException">The database is in-memory.</exception>
     public void Checkpoint()

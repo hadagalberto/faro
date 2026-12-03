@@ -55,4 +55,20 @@ BenchmarkDotNet pinning and hardware reporting make these numbers machine-specif
 
 ## Durability
 
-`FaroOptions.Durability` selects `Always` (fsync every WAL record), `Batched` (default; fsync on flush/checkpoint) or `None` (fastest, no crash guarantee). `db.Checkpoint()` compacts the WAL into a fresh checkpoint with an atomic rename; do not search a database instance while checkpointing it.
+`FaroOptions.Durability` selects how far an acknowledged write has travelled when the call returns:
+
+- `Always`: fsync after every WAL record. Survives process crash and power loss for every acknowledged write.
+- `Batched` (default): every record is handed to the OS before the call returns, so every acknowledged write survives a process crash. Fsync runs at the end of `UpsertBatch`, on `db.Flush()`, checkpoint and dispose, and at least every 256 records; a power loss or OS crash can lose records written since the last fsync. This is SQLite's `synchronous=NORMAL` contract.
+- `None`: no fsync and no per-record OS write. Records can sit in the 64 KB `FileStream` buffer, so even a process crash can lose them.
+
+Single-upsert throughput (one `Upsert` call per record, no batching), measured on Windows 11, NVMe SSD, .NET 10, default HNSW options (`M = 16`), random vectors, 2 000 records per run (500 for `Always`, which favours it slightly because the graph stays smaller):
+
+| Mode | 384 dimensions | 32 dimensions |
+| --- | --- | --- |
+| `None` | ~1 080 / s | ~2 480 / s |
+| `Batched` | ~1 040 / s | ~2 400 / s |
+| `Always` | ~960 / s | ~1 010 / s |
+
+The per-record OS write that makes `Batched` crash-safe costs about 4%; HNSW insertion dominates. Use `UpsertBatch` for bulk loads: it parallelises insertion and fsyncs once per batch in every mode except `None`.
+
+`db.Checkpoint()` writes a fresh checkpoint to a temporary file, fsyncs it, renames it over the old one and then resets the WAL. A checkpoint takes the database write lock, so searches and writes on the same instance are safe during it: they wait until it finishes.

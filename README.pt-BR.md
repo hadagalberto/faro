@@ -187,7 +187,17 @@ HybridHit<string>[] hybrid = docs.HybridSearch(queryEmbedding, "ação", k: 10);
 db.Checkpoint();                                  // arquivo temporário + rename atômico
 ```
 
-Na abertura o WAL é replayado e um write truncado no fim é descartado, deixando um prefixo consistente de operações confirmadas. As páginas de vetores do checkpoint são lidas via memory map. `FaroDb.InMemory()` oferece a mesma API sem arquivos. O formato binário está documentado em [docs/file-format.md](docs/file-format.md).
+Modos de durabilidade:
+
+| Modo | Sobrevive a crash do processo | Sobrevive a queda de energia / crash do SO |
+| --- | --- | --- |
+| `Always` | toda escrita confirmada | toda escrita confirmada (fsync por registro) |
+| `Batched` (padrão) | toda escrita confirmada (cada registro chega ao SO antes de a chamada retornar) | escritas até o último fsync: fim de `UpsertBatch`, `db.Flush()`, checkpoint, dispose ou a cada 256 registros |
+| `None` | sem garantia (registros podem ficar num buffer de 64 KB) | sem garantia |
+
+Na abertura o WAL é replayado. Um registro incompleto no fim do arquivo (crash durante uma escrita) é descartado e aparece em `db.RecoveryReport` como `TornTail`. Dano em qualquer outro lugar nunca é ignorado em silêncio: um frame inválido seguido de frames válidos, uma página de checkpoint com checksum errado ou uma tabela de páginas danificada fazem a abertura lançar `FaroCorruptionException` sem alterar os arquivos. `FaroDb.OpenWithRecovery(path, options, out var report)` recupera os dados válidos, guarda uma cópia `.wal.corrupt` do log danificado e lista cada região ignorada. Checkpoint e WAL têm um número de geração, então um crash entre instalar o checkpoint e zerar o log é reconhecido (`StaleLog`) e o log antigo não é aplicado duas vezes.
+
+As páginas de vetores do checkpoint são lidas via memory map. `FaroDb.InMemory()` oferece a mesma API sem arquivos. O formato binário está documentado em [docs/file-format.md](docs/file-format.md).
 
 ## Distâncias
 

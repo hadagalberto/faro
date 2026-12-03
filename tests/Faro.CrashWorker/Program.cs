@@ -12,9 +12,11 @@ using Faro.Payload;
 //                                                   after the checkpoint rename, before the WAL reset
 //   <db path> <durability> <start> upsert-forever   single upserts from key <start>, printing each
 //                                                   acknowledged key, until the parent kills it
+//   <db path> <durability> 0 hold-open              open the database, print "ready", wait for a
+//                                                   line on stdin, then dispose and exit 0
 if (args.Length < 3)
 {
-    throw new ArgumentException("expected: <db path> <durability> <record count> [batch|single|checkpoint-crash|upsert-forever]");
+    throw new ArgumentException("expected: <db path> <durability> <record count> [batch|single|checkpoint-crash|upsert-forever|hold-open]");
 }
 
 string path = args[0];
@@ -77,11 +79,21 @@ switch (mode)
         }
     }
 
+    case "hold-open":
+    {
+        // Improvement item 12c: a second process must not be able to open the same database.
+        Console.Out.WriteLine("ready");
+        Console.Out.Flush();
+        Console.In.ReadLine();
+        return 0;
+    }
+
     default:
         throw new ArgumentException($"unknown mode '{mode}'");
 }
 
 Environment.FailFast("faro-crash-probe");
+return 1;
 
 internal static class WorkerOptions
 {

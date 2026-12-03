@@ -350,4 +350,165 @@ public class FaroDbTests : PersistenceTestBase
 
         Assert.Equal(File.ReadAllBytes(first), File.ReadAllBytes(second));
     }
+
+    [Fact]
+    public void CollectionNames_AfterReopen_ListsPersistedCollections()
+    {
+        // Improvement item 7a: CollectionNames used to list only collections opened in the
+        // current session, so it was empty after a reopen. Names come from the test's own calls.
+        string path = DbPath();
+        using (var db = FaroDb.Open(path))
+        {
+            db.GetOrCreateCollection("zeta", Options()).Upsert(1, OneHot(1), MakeDoc(1));
+            db.GetOrCreateCollection("alpha", Options()).Upsert(1, OneHot(1), MakeDoc(1));
+            db.GetOrCreateCollection("checkpointed", Options()).Upsert(1, OneHot(1), MakeDoc(1));
+            db.Checkpoint();
+            db.GetOrCreateCollection("wal-only", Options()).Upsert(1, OneHot(1), MakeDoc(1));
+            Assert.True(db.DeleteCollection("zeta"));
+        }
+
+        using var reopened = FaroDb.Open(path);
+        Assert.Equal(["alpha", "checkpointed", "wal-only"], reopened.CollectionNames);
+    }
+
+    [Fact]
+    public void GetCollection_AfterReopen_IsNotSilentlyNull()
+    {
+        // Improvement item 7b: a stored but unopened collection used to come back as null, which
+        // reads as "does not exist". Chosen behaviour: throw and say how to open it.
+        string path = DbPath();
+        using (var db = FaroDb.Open(path))
+        {
+            db.GetOrCreateCollection("docs", Options()).Upsert(1, OneHot(1), MakeDoc(1));
+        }
+
+        using var reopened = FaroDb.Open(path);
+        var error = Assert.Throws<InvalidOperationException>(() => reopened.GetCollection<Doc>("docs"));
+        Assert.Contains("GetOrCreateCollection", error.Message);
+        Assert.Null(reopened.GetCollection<Doc>("missing"));
+
+        FaroDbCollection<Doc> opened = reopened.GetOrCreateCollection("docs", Options());
+        Assert.Same(opened, reopened.GetCollection<Doc>("docs"));
+        Assert.Throws<InvalidOperationException>(() => reopened.GetCollection<string, Doc>("docs"));
+    }
+
+    [Fact]
+    public void VectorOnlyCollection_WithoutSchema_UpsertsSearchesAndReopens()
+    {
+        // Improvement item 7c: no Schema and no FullTextField used to throw ArgumentException.
+        string path = DbPath();
+        CollectionOptions<Doc> VectorOnly() => new()
+        {
+            Dimensions = 16,
+            Distance = Distance.DotProduct,
+            TypeInfo = TestJsonContext.Default.Doc,
+        };
+
+        using (var db = FaroDb.Open(path))
+        {
+            FaroDbCollection<Doc> vectors = db.GetOrCreateCollection("vectors", VectorOnly());
+            for (int i = 0; i < 16; i++)
+            {
+                vectors.Upsert(i, OneHot(i), MakeDoc(i));
+            }
+
+            Assert.Equal(5, vectors.Search(OneHot(5), 1)[0].Key);
+            Assert.Throws<InvalidOperationException>(() => vectors.HybridSearch(OneHot(5), "gato", 3));
+            db.Checkpoint();
+            vectors.Upsert(16, OneHot(3), MakeDoc(16));
+        }
+
+        using var reopened = FaroDb.Open(path);
+        FaroDbCollection<Doc> loaded = reopened.GetOrCreateCollection("vectors", VectorOnly());
+        Assert.Equal(17, loaded.Count);
+        Assert.Equal(9, loaded.Search(OneHot(9), 1)[0].Key);
+        Assert.True(loaded.TryGet(16, out Doc? doc));
+        Assert.Equal(MakeDoc(16).Year, doc!.Year);
+    }
+
+    [Fact]
+    public void ReopenWithDifferentM_ThrowsOrExposesStoredValue()
+    {
+        // Improvement item 7d: a different M on reopen used to be silently ignored. Chosen
+        // behaviour: an explicit mismatch throws; omitting Index accepts and exposes the stored M.
+        string path = DbPath();
+        using (var db = FaroDb.Open(path))
+        {
+            db.GetOrCreateCollection("docs", Options()).Upsert(1, OneHot(1), MakeDoc(1)); // M = 8
+        }
+
+        using var reopened = FaroDb.Open(path);
+        CollectionOptions<Doc> original = Options();
+        var different = new CollectionOptions<Doc>
+        {
+            Dimensions = original.Dimensions,
+            Distance = original.Distance,
+            Index = new HnswOptions { M = 48, EfConstruction = 64, EfSearch = 32, Seed = 0x5EED },
+            Serializer = original.Serializer,
+            Schema = original.Schema,
+        };
+        var error = Assert.Throws<InvalidOperationException>(() => reopened.GetOrCreateCollection("docs", different));
+        Assert.Contains("M = 8", error.Message);
+
+        var unspecified = new CollectionOptions<Doc>
+        {
+            Dimensions = original.Dimensions,
+            Distance = original.Distance,
+            Serializer = original.Serializer,
+            Schema = original.Schema,
+        };
+        FaroDbCollection<Doc> loaded = reopened.GetOrCreateCollection("docs", unspecified);
+        Assert.Equal(8, loaded.Index.M);
+        Assert.Equal(64, loaded.Index.EfConstruction);
+        Assert.Equal(1, loaded.Count);
+    }
+
+    [Fact]
+    public void OpenTwice_ThrowsLockedException()
+    {
+        // Improvement item 12c: a database has one writer. A second open used to fail later with a
+        // raw sharing-violation IOException on the WAL (Windows) or succeed and interleave appends.
+        string path = DbPath();
+        using (var db = FaroDb.Open(path))
+        {
+            db.GetOrCreateCollection("docs", Options()).Upsert(1, OneHot(1), MakeDoc(1));
+            var error = Assert.Throws<FaroDatabaseLockedException>(() => FaroDb.Open(path));
+            Assert.Equal(Path.GetFullPath(path), error.DatabasePath);
+            Assert.Contains("already open", error.Message);
+            Assert.IsAssignableFrom<IOException>(error);
+
+            // The failed open must not have disturbed the first instance.
+            db.GetOrCreateCollection("docs", Options()).Upsert(2, OneHot(2), MakeDoc(2));
+        }
+
+        // Dispose releases the lock.
+        using var reopened = FaroDb.Open(path);
+        Assert.Equal(2, reopened.GetOrCreateCollection("docs", Options()).Count);
+    }
+
+    [Fact]
+    public void OpenWhileAnotherProcessHoldsIt_ThrowsLockedException()
+    {
+        string path = DbPath();
+        using System.Diagnostics.Process child = System.Diagnostics.Process.Start(
+            CrashWorkerProcess.StartInfoWithInput(path, ((int)Durability.Batched).ToString(), "0", "hold-open"))!;
+        try
+        {
+            Assert.Equal("ready", child.StandardOutput.ReadLine());
+            Assert.Throws<FaroDatabaseLockedException>(() => FaroDb.Open(path));
+        }
+        finally
+        {
+            child.StandardInput.WriteLine();
+            child.StandardInput.Flush();
+            if (!child.WaitForExit(TimeSpan.FromMinutes(1)))
+            {
+                child.Kill();
+            }
+        }
+
+        Assert.Equal(0, child.ExitCode);
+        using var reopened = FaroDb.Open(path); // the lock went away with the other process
+        Assert.Empty(reopened.CollectionNames);
+    }
 }

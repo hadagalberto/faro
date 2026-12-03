@@ -33,6 +33,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
     private WalFile? _wal;
     private readonly CorruptionReport _recoveryReport = new();
     private ulong _generation;
+    private FileStream? _lock;
     private bool _disposed;
 
     private FaroDb(string? path, FaroOptions options, bool inMemory)
@@ -46,6 +47,36 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
             return;
         }
 
+        // Improvement item 12c: one writer per database. Two instances used to surface a raw
+        // sharing-violation IOException on the WAL (or, on some platforms, interleave writes).
+        _lock = AcquireLock(path!);
+        try
+        {
+            Load(path!, options);
+        }
+        catch
+        {
+            _wal?.Dispose();
+            _mapped?.Dispose();
+            _lock.Dispose();
+            throw;
+        }
+    }
+
+    private static FileStream AcquireLock(string path)
+    {
+        try
+        {
+            return new FileStream(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException error) when (error is not FileNotFoundException and not DirectoryNotFoundException and not PathTooLongException)
+        {
+            throw new FaroDatabaseLockedException(path, error);
+        }
+    }
+
+    private void Load(string path, FaroOptions options)
+    {
         CheckpointData checkpoint = Faro.Persistence.Checkpoint.Read(path!, options.Recovery, _recoveryReport);
         _generation = checkpoint.Generation;
         foreach ((int id, CollectionDefinition definition) in checkpoint.Definitions)
@@ -103,15 +134,18 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
     /// </summary>
     public CorruptionReport RecoveryReport => _recoveryReport;
 
-    /// <summary>Names of all collections known to the database, including ones not yet materialised.</summary>
+    /// <summary>
+    /// Names of every collection in the database, sorted by ordinal: the ones stored in the
+    /// checkpoint and WAL as well as the ones created in this session. A stored collection must be
+    /// opened with <see cref="GetOrCreateCollection{TKey, TPayload}"/> (which supplies the payload
+    /// serializer) before <see cref="GetCollection{TKey, TPayload}"/> returns it.
+    /// </summary>
     public IReadOnlyCollection<string> CollectionNames
     {
         get
         {
-            lock (_collectionGate)
-            {
-                return _collections.Keys.ToArray();
-            }
+            ThrowIfDisposed();
+            return _state.Names();
         }
     }
 
@@ -163,13 +197,17 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         where TPayload : class =>
         (FaroDbCollection<TPayload>)GetOrCreateCollection<int, TPayload>(name, options);
 
-    /// <summary>Gets a previously materialised collection keyed by <see cref="int"/>.</summary>
+    /// <summary>Gets a collection keyed by <see cref="int"/> that was opened in this session.</summary>
     /// <typeparam name="TPayload">The payload type.</typeparam>
     /// <param name="name">The collection name.</param>
-    /// <returns>The collection, or <see langword="null"/> when it has not been materialised.</returns>
+    /// <returns>The collection, or <see langword="null"/> when no collection has this name.</returns>
+    /// <exception cref="InvalidOperationException">
+    /// The collection exists on disk but has not been opened in this session, or it was opened
+    /// with a different key or payload type.
+    /// </exception>
     public FaroDbCollection<TPayload>? GetCollection<TPayload>(string name)
         where TPayload : class =>
-        GetCollection<int, TPayload>(name) as FaroDbCollection<TPayload>;
+        (FaroDbCollection<TPayload>?)GetCollection<int, TPayload>(name);
 
     /// <summary>Gets or creates a collection with a caller-chosen key type.</summary>
     /// <typeparam name="TKey">One of <see cref="int"/>, <see cref="long"/>, <see cref="Guid"/> or <see cref="string"/>.</typeparam>
@@ -264,11 +302,16 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         }
     }
 
-    /// <summary>Gets a previously materialised collection with a caller-chosen key type.</summary>
+    /// <summary>Gets a collection with a caller-chosen key type that was opened in this session.</summary>
     /// <typeparam name="TKey">The collection's key type.</typeparam>
     /// <typeparam name="TPayload">The payload type.</typeparam>
     /// <param name="name">The collection name.</param>
-    /// <returns>The collection, or <see langword="null"/> when it has not been materialised.</returns>
+    /// <returns>The collection, or <see langword="null"/> when no collection has this name.</returns>
+    /// <exception cref="InvalidOperationException">
+    /// The collection exists on disk but has not been opened in this session (call
+    /// <see cref="GetOrCreateCollection{TKey, TPayload}"/> with its options), or it was opened with
+    /// a different key or payload type.
+    /// </exception>
     public FaroDbCollection<TKey, TPayload>? GetCollection<TKey, TPayload>(string name)
         where TKey : notnull
         where TPayload : class
@@ -277,9 +320,24 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         ThrowIfDisposed();
         lock (_collectionGate)
         {
-            return _collections.TryGetValue(name, out object? value)
-                ? value as FaroDbCollection<TKey, TPayload>
-                : null;
+            if (_collections.TryGetValue(name, out object? value))
+            {
+                return value as FaroDbCollection<TKey, TPayload>
+                    ?? throw new InvalidOperationException(
+                        $"collection '{name}' is open with a different key or payload type than " +
+                        $"<{typeof(TKey).Name}, {typeof(TPayload).Name}>");
+            }
+
+            // Improvement item 7: a stored collection used to come back as null, which reads as
+            // "does not exist". Opening it needs the payload serializer, so say how.
+            if (_state.TryGet(name, out _))
+            {
+                throw new InvalidOperationException(
+                    $"collection '{name}' exists in the database but has not been opened in this session; " +
+                    "call GetOrCreateCollection with its options (the payload serializer is needed to read it)");
+            }
+
+            return null;
         }
     }
 
@@ -325,7 +383,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         _wal?.Flush();
     }
 
-    /// <summary>Asynchronously flushes pending WAL records.</summary>
+    /// <summary>Runs <see cref="Flush"/> on the thread pool (no asynchronous I/O underneath).</summary>
     /// <param name="cancellationToken">Cancels the wait before the flush starts.</param>
     public Task FlushAsync(CancellationToken cancellationToken = default) =>
         Task.Run(Flush, cancellationToken);
@@ -391,7 +449,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         }
     }
 
-    /// <summary>Asynchronously checkpoints the database.</summary>
+    /// <summary>Runs <see cref="Checkpoint"/> on the thread pool (no asynchronous I/O underneath).</summary>
     /// <param name="cancellationToken">Cancels the wait before the checkpoint starts.</param>
     public Task CheckpointAsync(CancellationToken cancellationToken = default) =>
         Task.Run(Checkpoint, cancellationToken);
@@ -601,6 +659,17 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
             throw new InvalidOperationException(
                 $"collection '{definition.Name}' was created with a different key type, dimensionality, metric or schema");
         }
+
+        // Improvement item 7: graph construction tunables are fixed at creation. A reopen that
+        // asks for different ones used to be silently ignored; an omitted Index accepts them.
+        if (options.Index is { } index &&
+            (index.M != definition.M || index.EfConstruction != definition.EfConstruction))
+        {
+            throw new InvalidOperationException(
+                $"collection '{definition.Name}' was created with M = {definition.M} and EfConstruction = " +
+                $"{definition.EfConstruction}; reopening with M = {index.M} and EfConstruction = " +
+                $"{index.EfConstruction} is not supported. Omit CollectionOptions.Index to use the stored values.");
+        }
     }
 
     /// <summary>Flushes the WAL and releases the log and memory map.</summary>
@@ -618,6 +687,8 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
             _wal = null;
             _mapped?.Dispose();
             _mapped = null;
+            _lock?.Dispose();
+            _lock = null;
             _disposed = true;
         }
         finally
@@ -626,7 +697,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         }
     }
 
-    /// <summary>Asynchronously flushes and releases all file resources.</summary>
+    /// <summary>Runs <see cref="Dispose"/> on the thread pool (no asynchronous I/O underneath).</summary>
     public async ValueTask DisposeAsync()
     {
         if (!_disposed)

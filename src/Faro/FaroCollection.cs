@@ -68,11 +68,6 @@ public sealed class FaroCollection<T>
         ArgumentNullException.ThrowIfNull(serializer);
         ArgumentNullException.ThrowIfNull(index);
 
-        if (schema.FieldNames.Count == 0)
-        {
-            throw new ArgumentException("the payload schema must declare at least one field", nameof(schema));
-        }
-
         options ??= new CollectionOptions();
         if (options.HybridCandidateMultiplier < 1)
         {

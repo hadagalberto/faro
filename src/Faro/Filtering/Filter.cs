@@ -210,6 +210,14 @@ public abstract class Filter
 
     internal abstract void CollectFields(HashSet<string> fields);
 
+    /// <summary>
+    /// Lists every field this filter reads together with the payload kinds the operation accepts,
+    /// so a wrong-kind field is reported by name and kind before evaluation (improvement item 12).
+    /// </summary>
+    internal virtual void CollectUses(List<FieldUse> uses)
+    {
+    }
+
     internal abstract string Describe();
 
     private static Filter Range(string field, double min, double max, bool includeMin, bool includeMax)
@@ -257,6 +265,9 @@ public abstract class Filter
 
         internal override void CollectFields(HashSet<string> fields) => fields.Add(field);
 
+        internal override void CollectUses(List<FieldUse> uses) =>
+            uses.Add(new FieldUse(field, "Eq with a string", [FieldKind.Keyword, FieldKind.Tag]));
+
         internal override string Describe() => $"{field} = \"{value}\"";
 
         private static bool ContainsTag(FieldValue stored, string value)
@@ -283,6 +294,9 @@ public abstract class Filter
 
         internal override void CollectFields(HashSet<string> fields) => fields.Add(field);
 
+        internal override void CollectUses(List<FieldUse> uses) =>
+            uses.Add(new FieldUse(field, "Eq with a bool", [FieldKind.Bool]));
+
         internal override string Describe() => $"{field} = {(value ? "true" : "false")}";
     }
 
@@ -294,6 +308,9 @@ public abstract class Filter
             values.TryGet(field, out FieldValue stored) && stored.Kind == FieldKind.Numeric && stored.Number == value;
 
         internal override void CollectFields(HashSet<string> fields) => fields.Add(field);
+
+        internal override void CollectUses(List<FieldUse> uses) =>
+            uses.Add(new FieldUse(field, "Eq with a number", [FieldKind.Numeric]));
 
         internal override string Describe() => $"{field} = {value}";
     }
@@ -322,6 +339,9 @@ public abstract class Filter
         }
 
         internal override void CollectFields(HashSet<string> fields) => fields.Add(field);
+
+        internal override void CollectUses(List<FieldUse> uses) =>
+            uses.Add(new FieldUse(field, "Range", [FieldKind.Numeric]));
 
         internal override string Describe() =>
             $"{field} {(includeMin ? ">=" : ">")} {min} {(includeMax ? "<=" : "<")} {max}";
@@ -359,6 +379,9 @@ public abstract class Filter
         }
 
         internal override void CollectFields(HashSet<string> fields) => fields.Add(field);
+
+        internal override void CollectUses(List<FieldUse> uses) =>
+            uses.Add(new FieldUse(field, "In", [FieldKind.Keyword, FieldKind.Tag]));
 
         internal override string Describe() => $"{field} in [{string.Join(", ", values)}]";
 
@@ -399,6 +422,12 @@ public abstract class Filter
             right.CollectFields(fields);
         }
 
+        internal override void CollectUses(List<FieldUse> uses)
+        {
+            left.CollectUses(uses);
+            right.CollectUses(uses);
+        }
+
         internal override string Describe() => $"({left} & {right})";
     }
 
@@ -419,6 +448,12 @@ public abstract class Filter
             right.CollectFields(fields);
         }
 
+        internal override void CollectUses(List<FieldUse> uses)
+        {
+            left.CollectUses(uses);
+            right.CollectUses(uses);
+        }
+
         internal override string Describe() => $"({left} | {right})";
     }
 
@@ -437,6 +472,11 @@ public abstract class Filter
 
         internal override void CollectFields(HashSet<string> fields) => inner.CollectFields(fields);
 
+        internal override void CollectUses(List<FieldUse> uses) => inner.CollectUses(uses);
+
         internal override string Describe() => $"!({inner})";
     }
 }
+
+/// <summary>One field read by a filter, the operation reading it, and the payload kinds it accepts.</summary>
+internal readonly record struct FieldUse(string Field, string Operation, FieldKind[] Allowed);

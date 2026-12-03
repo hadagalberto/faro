@@ -41,6 +41,14 @@ internal static class CrashWorkerProcess
         return start;
     }
 
+    /// <summary>Same as <see cref="StartInfo"/>, with stdin redirected so the test can signal the worker.</summary>
+    internal static ProcessStartInfo StartInfoWithInput(params string[] arguments)
+    {
+        ProcessStartInfo start = StartInfo(arguments);
+        start.RedirectStandardInput = true;
+        return start;
+    }
+
     /// <summary>Runs the worker to completion and returns its exit code and output.</summary>
     internal static (int ExitCode, string Output) Run(params string[] arguments)
     {

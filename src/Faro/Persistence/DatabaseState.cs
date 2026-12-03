@@ -156,6 +156,17 @@ internal sealed class DatabaseState
         }
     }
 
+    /// <summary>Names of every collection in the database (checkpoint, WAL and this session), sorted by ordinal.</summary>
+    internal string[] Names()
+    {
+        lock (_gate)
+        {
+            string[] names = [.. _byName.Keys];
+            Array.Sort(names, StringComparer.Ordinal);
+            return names;
+        }
+    }
+
     internal bool TryGet(string name, out CollectionState? state)
     {
         lock (_gate)

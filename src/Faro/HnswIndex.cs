@@ -150,13 +150,17 @@ public sealed class HnswIndex
         }
     }
 
-    /// <summary>Total number of nodes inserted, including tombstoned ones.</summary>
+    /// <summary>
+    /// Number of node ids allocated so far, <b>including deleted nodes</b>. Ids are never reused,
+    /// and <see cref="Compact"/> keeps them, so this value only grows. It is the exclusive upper
+    /// bound of the ids in use, not the number of searchable vectors: use <see cref="LiveCount"/>.
+    /// </summary>
     public int Count
     {
         get { lock (_stateLock) { return _count; } }
     }
 
-    /// <summary>Number of live (non-deleted) nodes.</summary>
+    /// <summary>Number of live (non-deleted) nodes: the number of vectors a search can return.</summary>
     public int LiveCount => Volatile.Read(ref _liveCount);
 
     /// <summary>
@@ -171,6 +175,15 @@ public sealed class HnswIndex
 
     /// <summary>The distance metric of this index.</summary>
     public Distance Distance => _distance;
+
+    /// <summary>
+    /// Maximum links per node on layers above 0 (layer 0 allows twice as many). For a collection
+    /// reopened from disk this is the value stored at creation.
+    /// </summary>
+    public int M => _m;
+
+    /// <summary>Candidate list size used while inserting. For a reopened collection, the stored value.</summary>
+    public int EfConstruction => _efConstruction;
 
     /// <summary>Whether vectors are normalized on insertion (relevant for cosine scoring).</summary>
     internal bool NormalizesOnAdd => _normalize;

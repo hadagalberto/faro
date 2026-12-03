@@ -22,7 +22,12 @@ public sealed class CollectionOptions<TPayload> : CollectionOptions
     /// <summary>Distance metric. Defaults to <see cref="Distance.Cosine"/>.</summary>
     public Distance Distance { get; init; } = Distance.Cosine;
 
-    /// <summary>HNSW construction and search tuning. Dimensions are taken from <see cref="Dimensions"/>.</summary>
+    /// <summary>
+    /// HNSW construction and search tuning. Dimensions are taken from <see cref="Dimensions"/>.
+    /// Construction tunables are fixed when the collection is created: reopening with a different
+    /// <see cref="HnswOptions.M"/> or <see cref="HnswOptions.EfConstruction"/> throws. Leave this
+    /// <see langword="null"/> on reopen to accept the stored values (see <see cref="HnswIndex.M"/>).
+    /// </summary>
     public HnswOptions? Index { get; init; }
 
     /// <summary>Optional quantized search configuration.</summary>
@@ -34,7 +39,11 @@ public sealed class CollectionOptions<TPayload> : CollectionOptions
     /// </summary>
     public Func<TPayload, string?>? FullTextField { get; init; }
 
-    /// <summary>Declared payload fields. When omitted, a single full-text field is derived from <see cref="FullTextField"/>.</summary>
+    /// <summary>
+    /// Declared payload fields. When omitted, a single full-text field is derived from
+    /// <see cref="FullTextField"/>; when both are omitted the payload is stored but not indexed
+    /// (vector search only, no filters and no hybrid search).
+    /// </summary>
     public PayloadSchema<TPayload>? Schema { get; init; }
 
     /// <summary>Prebuilt source-generated payload serializer.</summary>
@@ -86,13 +95,11 @@ public sealed class CollectionOptions<TPayload> : CollectionOptions
             return Schema;
         }
 
-        if (FullTextField is null)
-        {
-            throw new ArgumentException(
-                "a collection needs either a Schema or a FullTextField selector", nameof(Schema));
-        }
-
-        return new PayloadSchema<TPayload>().FullText("text", FullTextField);
+        // Improvement item 7: with neither a schema nor a full-text selector the collection stores
+        // vectors with an opaque payload: vector search works, filters and BM25 are unavailable.
+        return FullTextField is null
+            ? new PayloadSchema<TPayload>()
+            : new PayloadSchema<TPayload>().FullText("text", FullTextField);
     }
 
     internal IPayloadSerializer<TPayload> ResolveSerializer()

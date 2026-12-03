@@ -169,6 +169,32 @@ public class FaroCollectionTests
     }
 
     [Fact]
+    public void RangeOnKeywordField_MessageNamesFieldKind()
+    {
+        // Improvement item 12b: the message used to be a generic "wrong kind" error. Expected
+        // wording follows the schema in TestModels.Schema(): tenant is Keyword, year is Numeric,
+        // active is Bool, tags is Tag.
+        FaroCollection<Doc> collection = Populate(Create());
+
+        var range = Assert.Throws<ArgumentException>(() => collection.Search(OneHot(0), 3, Filter.Range("tenant", 1, 2)));
+        Assert.StartsWith("field 'tenant' is a Keyword field; Range requires a Numeric field", range.Message);
+
+        var eq = Assert.Throws<ArgumentException>(() => collection.Search(OneHot(0), 3, Filter.Eq("year", "x")));
+        Assert.StartsWith("field 'year' is a Numeric field; Eq with a string requires a Keyword or Tag field", eq.Message);
+
+        // Nested filters are checked too, not only the root.
+        var nested = Assert.Throws<ArgumentException>(() => collection.Search(
+            OneHot(0), 3, Filter.And(Filter.Eq("tenant", "acme"), Filter.Not(Filter.Eq("tags", true)))));
+        Assert.StartsWith("field 'tags' is a Tag field; Eq with a bool requires a Bool field", nested.Message);
+
+        var unknown = Assert.Throws<ArgumentException>(() => collection.Search(OneHot(0), 3, Filter.Eq("unknown", "x")));
+        Assert.Contains("'unknown' is not declared in this collection's payload schema", unknown.Message);
+
+        var text = Assert.Throws<ArgumentException>(() => collection.Search(OneHot(0), 3, Filter.Eq("text", "x")));
+        Assert.Contains("full-text field", text.Message);
+    }
+
+    [Fact]
     public void HybridRrf_FusesBothRankings()
     {
         FaroCollection<Doc> collection = Populate(Create());

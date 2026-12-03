@@ -178,14 +178,30 @@ internal sealed class PayloadStore<T>
 
     internal void ValidateFields(Filter filter)
     {
-        var fields = new HashSet<string>(StringComparer.Ordinal);
-        filter.CollectFields(fields);
-        foreach (string field in fields)
+        var uses = new List<FieldUse>();
+        filter.CollectUses(uses);
+        foreach ((string field, string operation, FieldKind[] allowed) in uses)
         {
-            if (!_schema.TryGetKind(field, out FieldKind kind) || kind == FieldKind.Text)
+            if (!_schema.TryGetKind(field, out FieldKind kind))
             {
                 throw new ArgumentException(
-                    $"filter field '{field}' is not an indexed payload field of this collection",
+                    $"filter field '{field}' is not declared in this collection's payload schema",
+                    nameof(filter));
+            }
+
+            if (kind == FieldKind.Text)
+            {
+                throw new ArgumentException(
+                    $"field '{field}' is a full-text field: it feeds BM25 (HybridSearch) and cannot be filtered on; " +
+                    "declare a Keyword or Tags field for exact matches",
+                    nameof(filter));
+            }
+
+            if (Array.IndexOf(allowed, kind) < 0)
+            {
+                // Improvement item 12b: name the field's kind and the kind the operation needs.
+                throw new ArgumentException(
+                    $"field '{field}' is a {kind} field; {operation} requires a {string.Join(" or ", allowed)} field",
                     nameof(filter));
             }
         }

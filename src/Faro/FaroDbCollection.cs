@@ -71,7 +71,25 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         _keyToId = new ConcurrentDictionary<TKey, int>();
         _idToKey = new ConcurrentDictionary<int, TKey>();
 
-        var index = new HnswIndex(options.BuildIndexOptions());
+        // Graph tunables are fixed when the collection is created (improvement item 7d): take them
+        // from the stored definition, so a reopen without CollectionOptions.Index rebuilds the
+        // graph with the values it was built with. EfSearch is a search-time knob: an explicit
+        // Index may change it.
+        HnswOptions indexOptions = options.BuildIndexOptions();
+        indexOptions.M = definition.M;
+        indexOptions.EfConstruction = definition.EfConstruction;
+        indexOptions.Seed = definition.Seed;
+        indexOptions.LevelMultiplier = definition.LevelMultiplier;
+        indexOptions.ExtendCandidates = definition.ExtendCandidates;
+        indexOptions.KeepPrunedConnections = definition.KeepPrunedConnections;
+        indexOptions.Mc = definition.Mc;
+        indexOptions.NormalizeOnAdd = definition.NormalizeOnAdd;
+        if (options.Index is null)
+        {
+            indexOptions.EfSearch = definition.EfSearch;
+        }
+
+        var index = new HnswIndex(indexOptions);
         _collection = new FaroCollection<TPayload>(schema, serializer, index, options);
 
         index.Restore(state.SnapshotNodes(), db.MappedVectors, db.VectorOffsets(definition.Id));
@@ -153,6 +171,11 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
     /// Upserts many records. Payload preparation and HNSW insertion run in parallel; WAL appends
     /// are serialized by the log, so the resulting log is a valid sequence of independent records.
     /// </summary>
+    /// <remarks>
+    /// The batch is not atomic. Each record is committed on its own; the WAL is fsynced once when
+    /// the call returns. A crash or an exception part-way through leaves the records written so
+    /// far in place, and a reopen replays exactly those.
+    /// </remarks>
     /// <param name="items">Keys, vectors and payloads to upsert.</param>
     public void UpsertBatch(IEnumerable<(TKey Key, float[] Vector, TPayload Payload)> items)
     {
@@ -177,7 +200,10 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         _db.Flush();
     }
 
-    /// <summary>Asynchronously inserts or replaces one record.</summary>
+    /// <summary>
+    /// Runs <see cref="Upsert"/> on the thread pool. There is no asynchronous I/O underneath: this
+    /// only frees the calling thread.
+    /// </summary>
     /// <param name="key">The caller's stable key.</param>
     /// <param name="vector">Vector with the collection's dimensionality.</param>
     /// <param name="payload">The typed payload to store.</param>
@@ -186,7 +212,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         TKey key, float[] vector, TPayload payload, CancellationToken cancellationToken = default) =>
         Task.Run(() => UpsertCore(key, vector, payload), cancellationToken);
 
-    /// <summary>Asynchronously upserts a batch of records.</summary>
+    /// <summary>Runs <see cref="UpsertBatch"/> on the thread pool (no asynchronous I/O underneath).</summary>
     /// <param name="items">Keys, vectors and payloads to upsert.</param>
     /// <param name="cancellationToken">Cancels the operation before it starts.</param>
     public Task UpsertBatchAsync(
@@ -223,7 +249,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         }
     }
 
-    /// <summary>Asynchronously deletes a record by key.</summary>
+    /// <summary>Runs <see cref="Delete"/> on the thread pool (no asynchronous I/O underneath).</summary>
     /// <param name="key">The key to remove.</param>
     /// <param name="cancellationToken">Cancels the operation before it starts.</param>
     public Task<bool> DeleteAsync(TKey key, CancellationToken cancellationToken = default) =>
@@ -341,7 +367,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         }
     }
 
-    /// <summary>Asynchronously searches by vector.</summary>
+    /// <summary>Runs a vector search on the thread pool (no asynchronous I/O underneath).</summary>
     /// <param name="query">The query vector.</param>
     /// <param name="k">Maximum number of hits.</param>
     /// <param name="filter">Optional payload filter.</param>
@@ -400,7 +426,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         }
     }
 
-    /// <summary>Asynchronously runs a hybrid search.</summary>
+    /// <summary>Runs a hybrid search on the thread pool (no asynchronous I/O underneath).</summary>
     /// <param name="query">The query vector.</param>
     /// <param name="text">The full-text query.</param>
     /// <param name="k">Maximum number of fused hits.</param>

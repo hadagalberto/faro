@@ -200,7 +200,7 @@ internal ref struct DistanceHeap
     private void SiftDown(int start, (float Priority, int Id) item, int count)
     {
         int i = start;
-        for (;;)
+        for (; ; )
         {
             int left = 2 * i + 1;
             if (left >= count)

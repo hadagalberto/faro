@@ -31,6 +31,9 @@ jobs:
       - name: Restore
         run: dotnet restore Faro.sln
 
+      - name: Check formatting
+        run: dotnet format Faro.sln --verify-no-changes --no-restore
+
       - name: Build (warnings as errors)
         run: dotnet build Faro.sln -c Release --no-restore -warnaserror
         env:

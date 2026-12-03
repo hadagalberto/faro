@@ -2,7 +2,7 @@
 
 **Faro** is an embedded, zero-server vector database for .NET — "SQLite for embeddings". One NuGet package, one file on disk, SIMD distance kernels, exact and approximate indexes, and a path into Semantic Kernel / Microsoft.Extensions.AI RAG pipelines. MIT licensed, targets `net8.0` and `net10.0`, and is built to be Native AOT and trimming compatible.
 
-> **Status — Milestone 7:** Faro includes the `Microsoft.Extensions.VectorData` connector, an offline markdown RAG sample, exact/HNSW indexes, quantization with rescoring, typed payloads, filters, BM25 hybrid search, and a versioned single-file database with CRC32C WAL, torn-tail recovery, atomic checkpoints, memory mapping, in-memory mode and generic keys. This milestone adds measured BenchmarkDotNet results, the full documentation set and a stable zero-allocation search path. See [docs/architecture.md](docs/architecture.md) and [docs/tuning.md](docs/tuning.md).
+> **Status — 0.8.0 preview, unreleased** (builds from `main` are versioned `0.8.0-preview`; nothing is on NuGet yet): Faro includes the `Microsoft.Extensions.VectorData` connector, an offline markdown RAG sample, exact/HNSW indexes, quantization with rescoring, typed payloads, filters, BM25 hybrid search, and a versioned single-file database with CRC32C WAL, torn-tail recovery, atomic checkpoints, memory mapping, in-memory mode and generic keys. 0.8.0 adds an exclusive database file lock, file format version 2 (checksummed page table, checkpoint generations), safer HNSW deletes and corruption reporting; see [CHANGELOG.md](CHANGELOG.md). See [docs/architecture.md](docs/architecture.md) and [docs/tuning.md](docs/tuning.md).
 
 ## Install
 

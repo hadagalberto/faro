@@ -64,6 +64,26 @@ public class PackagingTests
         Assert.Contains("git clone https://github.com/hadagalberto/faro", readme);
     }
 
+    // 2026-12 review follow-up: README.md said "Status — Milestone 7" while the
+    // package version is 0.8.0. The status line must name the version that
+    // Directory.Build.props builds, not an old milestone number.
+    [Theory]
+    [InlineData("README.md")]
+    [InlineData("README.pt-BR.md")]
+    public void Readme_StatusLineNamesTheCurrentVersion(string readmeName)
+    {
+        string root = RepositoryRoot();
+        XDocument props = XDocument.Load(Path.Combine(root, "Directory.Build.props"));
+        string prefix = props.Descendants("VersionPrefix").Single().Value.Trim();
+
+        string readme = File.ReadAllText(Path.Combine(root, readmeName));
+        string status = Assert.Single(
+            readme.Split('\n'),
+            line => line.StartsWith("> **Status", StringComparison.Ordinal));
+        Assert.Contains(prefix, status, StringComparison.Ordinal);
+        Assert.DoesNotMatch(@"(Milestone|Marco) \d", status);
+    }
+
     private static string RepositoryRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

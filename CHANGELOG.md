@@ -4,7 +4,22 @@ All notable changes to Faro are documented here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+Improvement round of 2026-12; the item-by-item status is in [docs/IMPROVEMENTS-2026-12.md](docs/IMPROVEMENTS-2026-12.md).
+
+### Changed
+
+- **File format version 2.** The checkpoint header stores a CRC32C of the page table and a generation number; the WAL header (now 32 bytes) stores the generation of the checkpoint it belongs to. Version 1 files still open (as generation 0); files written by this version do not open in older versions.
+- `Durability.Batched` hands every WAL record to the operating system before the call returns (it used to keep up to 255 records in the `FileStream` buffer). Fsync timing is unchanged. Single-upsert throughput drops by about 4%.
+- `CorruptionIssue` has a `Kind` (`Corruption`, `TornTail`, `StaleLog`); `CorruptionReport` has `HasCorruption`. Both have a readable `ToString()`.
+
 ### Fixed
+
+- Deleting the HNSW entry point no longer strands the graph: the entry moves to the highest live node, an emptied graph starts fresh, `Restore` never picks a tombstone and re-links nodes that became unreachable, and deletes are serialised against inserts so a concurrent insert cannot attach to a node being deleted.
+- A damaged checkpoint page table (one flipped kind or collection-id byte) used to open as a silently empty or missing collection. It is now detected by the table checksum and by structural checks (unknown or duplicate pages, missing pages, id mismatches, records pointing at missing nodes).
+- A damaged WAL frame followed by valid frames is reported as corruption instead of being treated as a torn tail. Strict open throws and leaves the log untouched; salvage keeps a `.wal.corrupt` copy. The old behaviour truncated the log and dropped every later committed record without a report.
+- A crash between installing a checkpoint and resetting the WAL no longer replays the old log on top of the new checkpoint (after a collection drop and re-create this made the database impossible to open).
+- `Durability.Batched` no longer loses acknowledged single `Upsert` calls when the process is killed.
+- Documentation: the `Checkpoint` XML doc and the tuning guide no longer claim searches are unsafe during a checkpoint.
 
 - Checkpoint pages with a failed CRC32C, an out-of-range position or a malformed body now raise `FaroCorruptionException` instead of being treated as absent; `FaroDb.OpenWithRecovery` / `FaroOptions.Recovery` opt into salvaging valid data with a per-region `RecoveryReport`. Checkpoint reads use 64-bit offsets, so files over 2 GB open.
 - Same-key upserts are serialized by striped per-key gates, so concurrent batches no longer leave orphaned live nodes; `UpsertBatch` fsyncs at the batch boundary and Batched WAL appends flush every 256 records.

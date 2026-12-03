@@ -16,6 +16,7 @@
   <ItemGroup>
     <Compile Include="..\Shared\DeterministicRandom.cs" Link="Shared\DeterministicRandom.cs" />
     <Compile Include="..\Shared\FloatAssertions.cs" Link="Shared\FloatAssertions.cs" />
+    <Compile Include="..\Shared\BruteForceOracle.cs" Link="Shared\BruteForceOracle.cs" />
   </ItemGroup>
 
 </Project>

@@ -57,7 +57,11 @@ public sealed class HnswIndex
     private Quantizer? _quantizer;
 
     private readonly object _stateLock = new();
-    private readonly object _deleteLock = new();
+    // Structural writers (Delete, Replace, Compact, Restore) repair or rewire neighbourhoods that
+    // concurrent inserts would otherwise link into half-way through, stranding whole groups of
+    // nodes (improvement item 1's concurrent probe). Inserts share the read side, so parallel
+    // builds keep their throughput; searches never take this lock (adjacency is copy-on-write).
+    private readonly ReaderWriterLockSlim _topologyLock = new(LockRecursionPolicy.NoRecursion);
     private HnswNode?[] _nodes;
     private int _count;
     private int _entryPointId = -1;
@@ -226,58 +230,87 @@ public sealed class HnswIndex
         int oldMax;
         HnswNode node;
         HnswGraphView view;
-        lock (_stateLock)
+        _topologyLock.EnterReadLock();
+        try
         {
-            id = _count;
-            oldEntry = _entryPointId;
-            oldMax = _maxLevel;
-
-            int level = AssignLevel(id);
-            EnsureCapacity(id + 1);
-            node = new HnswNode(
-                id,
-                level,
-                VectorData.FromFloats(stored),
-                bits is null ? null : VectorData.FromBits(bits),
-                level);
-            _nodes[id] = node;
-            _count = id + 1;
-            if (_maxLevel < level)
+            lock (_stateLock)
             {
-                _maxLevel = level;
-                _entryPointId = id;
+                id = _count;
+                oldEntry = _entryPointId;
+                oldMax = _maxLevel;
+
+                int level = AssignLevel(id);
+                EnsureCapacity(id + 1);
+                node = new HnswNode(
+                    id,
+                    level,
+                    VectorData.FromFloats(stored),
+                    bits is null ? null : VectorData.FromBits(bits),
+                    level);
+                _nodes[id] = node;
+                _count = id + 1;
+                if (_maxLevel < level)
+                {
+                    _maxLevel = level;
+                    _entryPointId = id;
+                }
+
+                view = new HnswGraphView(_nodes, _count, _entryPointId, _maxLevel);
             }
 
-            view = new HnswGraphView(_nodes, _count, _entryPointId, _maxLevel);
-        }
-
-        if (_quantization is not null)
-        {
-            ReadOnlySpan<float> encodeSource = _distance == Distance.Hamming ? vector : node.Vector.Floats;
-            lock (_quantLock)
+            if (_quantization is not null)
             {
-                Quantizer? quantizer = Volatile.Read(ref _quantizer);
-                if (quantizer is null)
+                ReadOnlySpan<float> encodeSource = _distance == Distance.Hamming ? vector : node.Vector.Floats;
+                lock (_quantLock)
                 {
-                    if (_trainingSample.Count < QuantizationRuntime.TrainingSampleSize)
+                    Quantizer? quantizer = Volatile.Read(ref _quantizer);
+                    if (quantizer is null)
                     {
-                        _trainingSample.Add(encodeSource.ToArray());
+                        if (_trainingSample.Count < QuantizationRuntime.TrainingSampleSize)
+                        {
+                            _trainingSample.Add(encodeSource.ToArray());
+                        }
+                    }
+                    else if (_distance == Distance.Hamming)
+                    {
+                        quantizer.EncodePacked(node.Bits!.Bits, _codes!.AsSpan(id * _codeLength, _codeLength));
+                    }
+                    else
+                    {
+                        quantizer.Encode(encodeSource, _codes!.AsSpan(id * _codeLength, _codeLength));
                     }
                 }
-                else if (_distance == Distance.Hamming)
-                {
-                    quantizer.EncodePacked(node.Bits!.Bits, _codes!.AsSpan(id * _codeLength, _codeLength));
-                }
-                else
-                {
-                    quantizer.Encode(encodeSource, _codes!.AsSpan(id * _codeLength, _codeLength));
-                }
+            }
+
+            InsertNode(node, view, oldEntry, oldMax);
+            Interlocked.Increment(ref _liveCount);
+            return id;
+        }
+        finally
+        {
+            _topologyLock.ExitReadLock();
+        }
+    }
+
+    /// <summary>
+    /// The live node with the highest level, lowest id on ties, or -1 when there is none. This is
+    /// the entry-point rule (improvement item 1): the entry point must never be a tombstone,
+    /// because nothing links back to a deleted node and every later insert would be unreachable.
+    /// </summary>
+    private static int HighestLiveNode(HnswGraphView view, int excludedId = -1)
+    {
+        int entry = -1;
+        int level = -1;
+        for (int id = 0; id < view.Count; id++)
+        {
+            if (id != excludedId && view.Nodes[id] is { Deleted: false } candidate && candidate.Level > level)
+            {
+                entry = id;
+                level = candidate.Level;
             }
         }
 
-        InsertNode(node, view, oldEntry, oldMax);
-        Interlocked.Increment(ref _liveCount);
-        return id;
+        return entry;
     }
 
     /// <summary>Searches for the <paramref name="k"/> nearest live nodes using the configured efSearch.</summary>
@@ -331,7 +364,8 @@ public sealed class HnswIndex
     {
         ArgumentOutOfRangeException.ThrowIfNegative(id);
 
-        lock (_deleteLock)
+        _topologyLock.EnterWriteLock();
+        try
         {
             HnswGraphView view = CaptureView();
             if (id >= view.Count)
@@ -345,7 +379,21 @@ public sealed class HnswIndex
                 return false;
             }
 
-            node.Deleted = true;
+            lock (_stateLock)
+            {
+                node.Deleted = true;
+                if (_entryPointId == id)
+                {
+                    // Improvement item 1: never leave a tombstone as the entry point. Pick the
+                    // highest live node (lowest id on ties); an empty graph resets to -1 so the
+                    // next Add becomes the entry point.
+                    HnswGraphView current = new(_nodes, _count, _entryPointId, _maxLevel);
+                    int entry = HighestLiveNode(current);
+                    _entryPointId = entry;
+                    _maxLevel = entry < 0 ? -1 : _nodes[entry]!.Level;
+                }
+            }
+
             Interlocked.Decrement(ref _liveCount);
 
             for (int layer = 0; layer <= node.Level; layer++)
@@ -456,6 +504,10 @@ public sealed class HnswIndex
 
             return true;
         }
+        finally
+        {
+            _topologyLock.ExitWriteLock();
+        }
     }
 
     /// <summary>
@@ -465,7 +517,8 @@ public sealed class HnswIndex
     /// </summary>
     public void Compact()
     {
-        lock (_deleteLock)
+        _topologyLock.EnterWriteLock();
+        try
         {
             lock (_stateLock)
             {
@@ -515,6 +568,10 @@ public sealed class HnswIndex
                 _entryPointId = entry;
                 _maxLevel = maxLevel;
             }
+        }
+        finally
+        {
+            _topologyLock.ExitWriteLock();
         }
     }
 
@@ -1622,7 +1679,8 @@ public sealed class HnswIndex
         MappedVectorRegion? region,
         IReadOnlyDictionary<int, long>? vectorOffsets)
     {
-        lock (_deleteLock)
+        _topologyLock.EnterWriteLock();
+        try
         {
             HnswNode?[] restored;
             int count;
@@ -1692,12 +1750,14 @@ public sealed class HnswIndex
                     if (!node.Deleted)
                     {
                         live++;
-                    }
 
-                    if (level > maxLevel)
-                    {
-                        maxLevel = level;
-                        entry = node.Id;
+                        // Improvement item 1: a tombstone is never the entry point. Persisted
+                        // nodes arrive in id order, so ">" keeps the lowest id on level ties.
+                        if (level > maxLevel || (level == maxLevel && node.Id < entry))
+                        {
+                            maxLevel = level;
+                            entry = node.Id;
+                        }
                     }
 
                     if (_quantization is not null)
@@ -1737,7 +1797,101 @@ public sealed class HnswIndex
             // whole graph from vectors: O(edges) rather than O(n·log n), which used to take 82 s
             // to reopen 20k x 128 versus 0.14 s to write the checkpoint.
             RestoreReciprocalLinks(restored, count);
+            RepairUnreachableNodes();
             RestoredFromStoredTopology = true;
+        }
+        finally
+        {
+            _topologyLock.ExitWriteLock();
+        }
+    }
+
+    /// <summary>
+    /// Re-links every live node that cannot be reached from the entry point on one of its layers.
+    /// </summary>
+    /// <remarks>
+    /// Delete repairs (and the links other nodes gain when a neighbour is inserted later) live
+    /// only in memory: the WAL and checkpoint store each node's insert-time adjacency. After a
+    /// reopen, a node whose only path went through a since-deleted node can therefore be an
+    /// island. This pass costs one breadth-first walk per layer (linear in the number of edges)
+    /// plus one regular insert-style connection per stranded node, and it also heals files
+    /// written by versions that left a tombstone as the entry point.
+    /// </remarks>
+    /// <returns>The number of nodes that had to be re-linked.</returns>
+    internal int RepairUnreachableNodes()
+    {
+        HnswGraphView view = CaptureView();
+        if (view.EntryPointId < 0)
+        {
+            return 0;
+        }
+
+        int maxLevel = view.MaxLevel;
+        var reachable = new bool[maxLevel + 1][];
+        for (int layer = 0; layer <= maxLevel; layer++)
+        {
+            reachable[layer] = new bool[view.Count];
+            MarkReachable(view, layer, view.EntryPointId, reachable[layer]);
+        }
+
+        int repaired = 0;
+        for (int id = 0; id < view.Count; id++)
+        {
+            if (view.Nodes[id] is not { Deleted: false } node || id == view.EntryPointId)
+            {
+                continue;
+            }
+
+            int top = Math.Min(node.Level, maxLevel);
+            bool stranded = false;
+            for (int layer = 0; layer <= top && !stranded; layer++)
+            {
+                stranded = !reachable[layer][id];
+            }
+
+            if (!stranded)
+            {
+                continue;
+            }
+
+            ConnectNode(node, view, view.EntryPointId, maxLevel);
+            repaired++;
+            for (int layer = 0; layer <= top; layer++)
+            {
+                MarkReachable(view, layer, id, reachable[layer]);
+            }
+        }
+
+        return repaired;
+    }
+
+    /// <summary>Breadth-first walk over live nodes of one layer, marking everything reachable from <paramref name="start"/>.</summary>
+    private static void MarkReachable(HnswGraphView view, int layer, int start, bool[] marked)
+    {
+        if (marked[start])
+        {
+            return;
+        }
+
+        var queue = new Queue<int>();
+        marked[start] = true;
+        queue.Enqueue(start);
+        while (queue.Count > 0)
+        {
+            HnswNode current = view.Nodes[queue.Dequeue()]!;
+            for (int source = 0; source < 2; source++)
+            {
+                int[] adjacent = source == 0 ? current.GetLinks(layer) : current.GetBackbone(layer);
+                foreach (int next in adjacent)
+                {
+                    if ((uint)next < (uint)view.Count && !marked[next] &&
+                        view.Nodes[next] is { Deleted: false } neighbor && neighbor.Level >= layer)
+                    {
+                        marked[next] = true;
+                        queue.Enqueue(next);
+                    }
+                }
+            }
         }
     }
 
@@ -1800,6 +1954,19 @@ public sealed class HnswIndex
     internal bool Replace(int id, ReadOnlySpan<float> vector)
     {
         ValidateVector(vector);
+        _topologyLock.EnterWriteLock();
+        try
+        {
+            return ReplaceCore(id, vector);
+        }
+        finally
+        {
+            _topologyLock.ExitWriteLock();
+        }
+    }
+
+    private bool ReplaceCore(int id, ReadOnlySpan<float> vector)
+    {
         HnswGraphView view = CaptureView();
         if ((uint)id >= (uint)view.Count || view.Nodes[id] is not { } node)
         {

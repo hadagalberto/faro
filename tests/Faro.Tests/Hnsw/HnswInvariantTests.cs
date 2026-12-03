@@ -165,6 +165,36 @@ public class HnswInvariantTests
     }
 
     [Fact]
+    public void DeleteEntryPoint_ThenAdd_KeepsEveryLiveNodeReachableOnEveryLayer()
+    {
+        // Improvement item 1: delete the entry point several times, interleaved with inserts.
+        var index = Build(count: 300, m: 8);
+        for (int round = 0; round < 10; round++)
+        {
+            Assert.True(index.Delete(index.EntryPointId));
+            for (int i = 0; i < 20; i++)
+            {
+                index.Add(DeterministicRandom.GaussianVector(Dim, DeterministicRandom.DeriveSeed(0x5eed_f00e, round * 20 + i)));
+            }
+        }
+
+        var view = index.CurrentView;
+        for (int layer = 0; layer <= index.MaxLevel; layer++)
+        {
+            int expected = 0;
+            for (int id = 0; id < view.Count; id++)
+            {
+                if (view.Nodes[id] is { Deleted: false } node && node.Level >= layer)
+                {
+                    expected++;
+                }
+            }
+
+            AssertReachable(index, layer, expected);
+        }
+    }
+
+    [Fact]
     public void Compact_RemovesTombstones_NoLinksPointToThem_LiveDataPreserved()
     {
         var index = Build(count: 400, m: 6);
@@ -259,6 +289,11 @@ public class HnswInvariantTests
     {
         var view = index.CurrentView;
         Assert.True(view.EntryPointId >= 0, "entry point must exist");
+        // Improvement item 1: this helper used to treat a tombstoned entry point as traversable,
+        // which hid the bug where deleting the entry point stranded every later insert. The entry
+        // point must be live whenever any live node exists.
+        Assert.True(index.LiveCount == 0 || view.Nodes[view.EntryPointId] is { Deleted: false },
+            $"entry point {view.EntryPointId} is a tombstone while {index.LiveCount} nodes are live");
 
         var visited = new bool[view.Count];
         var queue = new Queue<int>();
@@ -275,7 +310,6 @@ public class HnswInvariantTests
                 continue;
             }
 
-            // The entry point may be tombstoned; its links are still valid traversal edges.
             if (!node.Deleted)
             {
                 seen++;
@@ -296,7 +330,7 @@ public class HnswInvariantTests
                         continue;
                     }
 
-                    bool traversable = next == view.EntryPointId || view.Nodes[next] is { Deleted: false };
+                    bool traversable = view.Nodes[next] is { Deleted: false };
                     if (!visited[next] && traversable)
                     {
                         visited[next] = true;

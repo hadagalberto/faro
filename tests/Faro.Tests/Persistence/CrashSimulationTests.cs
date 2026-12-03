@@ -46,7 +46,7 @@ public class CrashSimulationTests : PersistenceTestBase
         var offsets = new List<int> { 0, 8, 16, 17, 31, 32, 33, wal.Length - 1 };
         offsets.AddRange(ends.Select(end => checked((int)end)));
         var random = new Random(0x5EED);
-        for (int i = 0; i < 48; i++)
+        for (int i = 0; i < 48 * FuzzSettings.Multiplier; i++)
         {
             offsets.Add(random.Next(0, wal.Length + 1));
         }

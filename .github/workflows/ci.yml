@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *" # nightly long crash and corruption runs (job "nightly")
 
 permissions:
   contents: read
@@ -12,11 +14,14 @@ permissions:
 jobs:
   build-test:
     name: Build & test (${{ matrix.os }}, net8.0 + net10.0)
+    if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # macos-latest and ubuntu-24.04-arm are ARM64: they run the Vector128 (AdvSimd) kernel
+        # path and the little-endian file I/O on a second architecture.
+        os: [ubuntu-latest, windows-latest, macos-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,8 +47,78 @@ jobs:
       - name: Test (net8.0 + net10.0)
         run: dotnet test Faro.sln -c Release --no-build
 
+  pack:
+    name: Pack + package validation
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Pack (package validation enabled in the projects)
+        run: |
+          dotnet pack src/Faro/Faro.csproj -c Release -p:CI=true -o artifacts -warnaserror
+          dotnet pack src/Faro.VectorData/Faro.VectorData.csproj -c Release -p:CI=true -o artifacts -warnaserror
+
+      - name: Check package contents
+        run: |
+          set -euo pipefail
+          for id in Faro Faro.VectorData; do
+            nupkg=$(ls artifacts/$id.[0-9]*.nupkg | grep -v snupkg)
+            test -f "${nupkg%.nupkg}.snupkg" || { echo "missing symbols package for $id"; exit 1; }
+            listing=$(unzip -l "$nupkg")
+            for entry in README.md icon.png lib/net8.0/$id.dll lib/net8.0/$id.xml lib/net10.0/$id.dll lib/net10.0/$id.xml; do
+              grep -q " $entry\$" <<<"$listing" || { echo "$nupkg is missing $entry"; echo "$listing"; exit 1; }
+            done
+            echo "$nupkg: ok"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: |
+            artifacts/*.nupkg
+            artifacts/*.snupkg
+
+  nightly:
+    name: Nightly crash loop and corruption fuzzing
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Build
+        run: dotnet build Faro.sln -c Release -warnaserror
+
+      # 10 000 kill/reopen cycles of the crash worker, and the corruption fuzzers at 10x their
+      # normal iteration counts. Both knobs are read by the tests themselves.
+      - name: Crash loop and fuzzers
+        env:
+          FARO_CRASH_CYCLES: "10000"
+          FARO_FUZZ_MULTIPLIER: "10"
+        run: >-
+          dotnet test tests/Faro.Tests/Faro.Tests.csproj -c Release --no-build -f net10.0 --
+          --filter-class "*WalDurabilityTests" --filter-class "*CrashSimulationTests"
+          --filter-class "*CheckpointCorruptionTests" --filter-class "*RealisticPersistenceTests"
+          --filter-class "*CheckpointCrashWindowTests"
+
   aot-smoke:
     name: Native AOT publish + sample smoke (${{ matrix.rid }})
+    if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

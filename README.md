@@ -4,6 +4,28 @@
 
 > **Status — Milestone 7:** Faro includes the `Microsoft.Extensions.VectorData` connector, an offline markdown RAG sample, exact/HNSW indexes, quantization with rescoring, typed payloads, filters, BM25 hybrid search, and a versioned single-file database with CRC32C WAL, torn-tail recovery, atomic checkpoints, memory mapping, in-memory mode and generic keys. This milestone adds measured BenchmarkDotNet results, the full documentation set and a stable zero-allocation search path. See [docs/architecture.md](docs/architecture.md) and [docs/tuning.md](docs/tuning.md).
 
+## Install
+
+Faro is not on NuGet yet. Until the first release, build the packages from source (.NET SDK 10 required; the libraries target `net8.0` and `net10.0`):
+
+```bash
+git clone https://github.com/hadagalberto/faro.git
+cd faro
+dotnet pack src/Faro/Faro.csproj -c Release -o artifacts
+dotnet pack src/Faro.VectorData/Faro.VectorData.csproj -c Release -o artifacts
+```
+
+Then add them to your project from that folder:
+
+```bash
+dotnet new nugetconfig   # in your project folder, if it has no nuget.config yet
+dotnet nuget add source /path/to/faro/artifacts --name faro-local --configfile nuget.config
+dotnet add package Faro --version 0.8.0-preview
+dotnet add package Faro.VectorData --version 0.8.0-preview
+```
+
+or reference the project directly with `dotnet add reference /path/to/faro/src/Faro/Faro.csproj`. Once the packages are published, `dotnet add package Faro` and `dotnet add package Faro.VectorData` will be enough.
+
 ## Why Faro
 
 Most .NET HNSW packages hand you a bare index. Faro aims at the complete database around it: measured recall, quantization with rescoring, filters that stay accurate under high selectivity, hybrid vector + BM25 search, and crash-safe single-file persistence. The exact `FlatIndex` in this release is the ground-truth engine every later approximate index is validated against.

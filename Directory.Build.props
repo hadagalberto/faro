@@ -23,13 +23,22 @@
     <Company>Hadagalberto Junior</Company>
     <Product>Faro</Product>
     <Copyright>Copyright &#169; Hadagalberto Junior</Copyright>
-    <VersionPrefix>0.1.0</VersionPrefix>
+    <!-- Must equal the top version heading in CHANGELOG.md (checked by PackagingTests). Builds
+         from main are previews of that version until it is released. -->
+    <VersionPrefix>0.8.0</VersionPrefix>
+    <VersionSuffix>preview</VersionSuffix>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/hadagalberto/faro</PackageProjectUrl>
     <PackageTags>vector database;embeddings;hnsw;simd;semantic-search;full-text-search;dotnet</PackageTags>
     <NeutralLanguage>en-US</NeutralLanguage>
     <Description>Faro &#8212; embedded, zero-server vector database for .NET.</Description>
+    <PackageIcon>icon.png</PackageIcon>
+
+    <!-- Symbols ship as a separate .snupkg so SourceLink can step into the library. -->
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
+
 
   <ItemGroup>
     <!-- Build-time only. 10.0.404: the newest line that still targets net8.0 and whose

@@ -4,6 +4,28 @@
 
 > **Status — Marco 7:** inclui o conector `Microsoft.Extensions.VectorData`, o exemplo RAG offline com embedder determinístico local, índices Flat/HNSW, quantização com rescore, payloads tipados, filtros, BM25 híbrido, banco em arquivo único com WAL CRC32C, recuperação de write truncado, checkpoints atômicos, memória mapeada, modo in-memory, chaves genéricas, benchmark medido e documentação completa. Veja [docs/architecture.md](docs/architecture.md) e [docs/tuning.md](docs/tuning.md).
 
+## Instalação
+
+Faro ainda não está no NuGet. Até o primeiro release, gere os pacotes a partir do código-fonte (requer .NET SDK 10; as bibliotecas têm alvo `net8.0` e `net10.0`):
+
+```bash
+git clone https://github.com/hadagalberto/faro.git
+cd faro
+dotnet pack src/Faro/Faro.csproj -c Release -o artifacts
+dotnet pack src/Faro.VectorData/Faro.VectorData.csproj -c Release -o artifacts
+```
+
+Depois adicione-os ao seu projeto a partir dessa pasta:
+
+```bash
+dotnet new nugetconfig   # na pasta do seu projeto, se ainda não houver nuget.config
+dotnet nuget add source /caminho/para/faro/artifacts --name faro-local --configfile nuget.config
+dotnet add package Faro --version 0.8.0-preview
+dotnet add package Faro.VectorData --version 0.8.0-preview
+```
+
+ou referencie o projeto diretamente com `dotnet add reference /caminho/para/faro/src/Faro/Faro.csproj`. Quando os pacotes forem publicados, bastará `dotnet add package Faro` e `dotnet add package Faro.VectorData`.
+
 ## Por que Faro
 
 A maioria das bibliotecas HNSW para .NET entrega apenas um índice. Faro visa o banco completo: recall medido, quantização com rescore, filtros precisos mesmo com alta seletividade, busca híbrida vetor + BM25 e persistência crash-safe em arquivo único. O `FlatIndex` exato é a verdade-ground usada para validar os índices aproximados.

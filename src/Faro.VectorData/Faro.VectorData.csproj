@@ -3,6 +3,9 @@
   <PropertyGroup>
     <Description>Faro connector for Microsoft.Extensions.VectorData &#8212; plugs Faro into Semantic Kernel / Microsoft.Extensions.AI RAG pipelines.</Description>
     <IsPackable>true</IsPackable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <EnablePackageValidation>true</EnablePackageValidation>
     <!-- The provider-side model/filter support types of VectorData.Abstractions 11 are marked
          [Experimental(MEVD9001)]. Faro is a provider, so using them is intentional; the diagnostic
          is suppressed only in this project. -->
@@ -15,6 +18,11 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Faro\Faro.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="/" />
+    <None Include="..\..\assets\icon.png" Pack="true" PackagePath="/" Visible="false" />
   </ItemGroup>
 
 </Project>

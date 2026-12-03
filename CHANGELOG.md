@@ -2,7 +2,9 @@
 
 All notable changes to Faro are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow Semantic Versioning.
 
-## [Unreleased]
+## [0.8.0] — Unreleased
+
+Builds from `main` are versioned `0.8.0-preview` until this release is cut. Earlier milestones (0.1.0 to 0.7.0) were never published as packages.
 
 Improvement round of 2026-12; the item-by-item status is in [docs/IMPROVEMENTS-2026-12.md](docs/IMPROVEMENTS-2026-12.md).
 

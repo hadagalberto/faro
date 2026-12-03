@@ -66,6 +66,14 @@ public class WalDurabilityTests : PersistenceTestBase
         int nextKey = 0;
         for (int cycle = 0; cycle < cycles; cycle++)
         {
+            if (cycle > 0 && cycle % 50 == 0)
+            {
+                // Long nightly runs start a fresh database every 50 cycles so reopen time (and
+                // the log) stays bounded; every cycle still kills a writer mid-stream.
+                path = DbPath($"kill-{cycle}.faro");
+                nextKey = 0;
+            }
+
             int lastAcknowledged = nextKey - 1;
             int target = nextKey + 40 + (cycle * 37 % 60);
             using (Process child = Process.Start(CrashWorkerProcess.StartInfo(
@@ -166,6 +174,53 @@ public class WalDurabilityTests : PersistenceTestBase
         Assert.False(db.RecoveryReport.HasCorruption);
         Assert.Equal(lastStart, new FileInfo(walPath).Length);
         Assert.Equal(49, db.GetOrCreateCollection("docs", Options()).Count);
+    }
+
+    [Fact]
+    public void RandomWalBitFlips_NeverSilentlyDropCommittedRecords()
+    {
+        // Improvement item 3, fuzzed: one random bit flip anywhere in a 50-record log. Allowed
+        // outcomes, derived from the format: damage before the last frame must make strict open
+        // throw and leave the file alone; damage inside the last frame is indistinguishable from
+        // a torn append and drops exactly that record (reported as TornTail); a flip in the
+        // unchecksummed reserved header bytes [28, 32) changes nothing.
+        string path = WriteFiftyRecords();
+        string walPath = path + WalFile.Suffix;
+        byte[] good = File.ReadAllBytes(walPath);
+        int lastStart = WalFrames(good)[^1].Start;
+        var random = new Random(0xF1A9);
+        int cases = 64 * FuzzSettings.Multiplier;
+        for (int caseNumber = 0; caseNumber < cases; caseNumber++)
+        {
+            int offset = random.Next(0, good.Length);
+            byte[] bad = (byte[])good.Clone();
+            bad[offset] ^= (byte)(1 << random.Next(8));
+            File.WriteAllBytes(walPath, bad);
+            string where = $"case {caseNumber}: bit flip at offset {offset} of {good.Length} (last frame at {lastStart})";
+
+            if (offset >= 28 && offset < WalFile.HeaderSize)
+            {
+                using var db = FaroDb.Open(path);
+                Assert.Equal(50, db.GetOrCreateCollection("docs", Options()).Count);
+                Assert.False(db.RecoveryReport.HasIssues, where);
+            }
+            else if (offset < lastStart)
+            {
+                Assert.Throws<FaroCorruptionException>(() =>
+                {
+                    using var _ = FaroDb.Open(path);
+                });
+                Assert.Equal(bad, File.ReadAllBytes(walPath));
+            }
+            else
+            {
+                using var db = FaroDb.Open(path);
+                FaroDbCollection<Doc> docs = db.GetOrCreateCollection("docs", Options());
+                Assert.Equal(49, docs.Count);
+                Assert.False(docs.ContainsKey(49), where);
+                Assert.Equal(RecoveryIssueKind.TornTail, Assert.Single(db.RecoveryReport.Issues).Kind);
+            }
+        }
     }
 
     private string WriteFiftyRecords()

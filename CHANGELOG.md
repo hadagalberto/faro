@@ -8,8 +8,22 @@ Builds from `main` are versioned `0.8.0-preview` until this release is cut. Earl
 
 Improvement round of 2026-12; the item-by-item status is in [docs/IMPROVEMENTS-2026-12.md](docs/IMPROVEMENTS-2026-12.md).
 
+### Added
+
+- `FaroDb` takes an exclusive lock on `<path>.lock`; opening a database that is already open (in this or another process) throws `FaroDatabaseLockedException` (an `IOException`).
+- `FaroDb.CollectionNames` lists every persisted collection after a reopen, including collections not yet opened with `GetOrCreateCollection`.
+- Collections without a payload schema: `CollectionOptions.Schema` and `FullTextField` are optional, for vector-only use.
+- `HnswIndex.M` and `HnswIndex.EfConstruction` expose the graph parameters in use (after a reopen, the stored ones).
+- CI: macOS and Linux ARM64 legs, a `pack` job that checks the package contents, `dotnet format --verify-no-changes`, and a nightly job with longer crash and corruption fuzzing (`FARO_CRASH_CYCLES`, `FARO_FUZZ_MULTIPLIER`).
+- Packaging: `0.8.0-preview` version, package readme, icon, symbol packages (`.snupkg`), package validation, and XML docs for `Faro.VectorData`. `global.json` pins the .NET 10 SDK band.
+- `docs/IMPROVEMENTS-2026-12.md`, an independent ANN comparison harness (`benchmarks/Faro.AnnCompare`) and an ef/recall table in `docs/tuning.md`.
+
 ### Changed
 
+- `HnswIndex.Delete` visits only the nodes that link to the deleted node (a per-node reverse index) instead of sweeping the whole graph twice per layer. On 32-d data a delete took 2.9 ms at 20k nodes and 12.7 ms at 100k; it now takes 3.1 ms and 3.8 ms. The resulting graph is identical to the old sweep's.
+- `FaroDb.GetCollection` throws `InvalidOperationException` when the collection exists but has not been opened in this session (or was opened with other types). It returns `null` only when no such collection exists. It used to return `null` in both cases.
+- Reopening a collection with an explicit `HnswOptions` whose `M` or `EfConstruction` differ from the stored values throws; the values were silently ignored before. Leave `Index` unset to accept the stored values.
+- Filter errors name the field's kind and the kind the operation needs, for example `field 'tenant' is a Keyword field; Range requires a Numeric field`.
 - **File format version 2.** The checkpoint header stores a CRC32C of the page table and a generation number; the WAL header (now 32 bytes) stores the generation of the checkpoint it belongs to. Version 1 files still open (as generation 0); files written by this version do not open in older versions.
 - `Durability.Batched` hands every WAL record to the operating system before the call returns (it used to keep up to 255 records in the `FileStream` buffer). Fsync timing is unchanged. Single-upsert throughput drops by about 4%.
 - `CorruptionIssue` has a `Kind` (`Corruption`, `TornTail`, `StaleLog`); `CorruptionReport` has `HasCorruption`. Both have a readable `ToString()`.
@@ -22,6 +36,7 @@ Improvement round of 2026-12; the item-by-item status is in [docs/IMPROVEMENTS-2
 - A crash between installing a checkpoint and resetting the WAL no longer replays the old log on top of the new checkpoint (after a collection drop and re-create this made the database impossible to open).
 - `Durability.Batched` no longer loses acknowledged single `Upsert` calls when the process is killed.
 - Documentation: the `Checkpoint` XML doc and the tuning guide no longer claim searches are unsafe during a checkpoint.
+- Documentation: `UpsertBatch` is documented as not atomic; `*Async` methods are documented as thread-pool wrappers; reopen is documented as completing links and re-linking nodes (results can differ slightly from before the reopen); `HnswIndex.Count` is documented as including deleted nodes.
 
 - Checkpoint pages with a failed CRC32C, an out-of-range position or a malformed body now raise `FaroCorruptionException` instead of being treated as absent; `FaroDb.OpenWithRecovery` / `FaroOptions.Recovery` opt into salvaging valid data with a per-region `RecoveryReport`. Checkpoint reads use 64-bit offsets, so files over 2 GB open.
 - Same-key upserts are serialized by striped per-key gates, so concurrent batches no longer leave orphaned live nodes; `UpsertBatch` fsyncs at the batch boundary and Batched WAL appends flush every 256 records.

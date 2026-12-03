@@ -237,14 +237,28 @@ var docs = db.GetOrCreateCollection<string, Doc>("docs", new CollectionOptions<D
 });
 
 docs.Upsert("doc-1", embedding, doc);                 // string keys; long, Guid and int also work
-docs.UpsertBatch(items);                              // parallelised HNSW insertion
-await docs.UpsertAsync("doc-2", embedding, doc);      // async variants accept CancellationToken
+docs.UpsertBatch(items);                              // parallel HNSW insertion; not atomic, one fsync at the end
+await docs.UpsertAsync("doc-2", embedding, doc);      // *Async = the sync call on the thread pool (no async I/O)
 
 SearchHit<string>[] hits = docs.Search(queryEmbedding, k: 10, filter: Filter.Eq("tenant", "acme"));
 HybridHit<string>[] hybrid = docs.HybridSearch(queryEmbedding, "ação", k: 10);
 
 db.Checkpoint();                                      // temp file + atomic rename; resets the WAL
+
+// Opening an existing file: CollectionNames lists every stored collection. Open one again with
+// GetOrCreateCollection and the same options; leave Index unset to keep the stored M/EfConstruction.
+// Only one FaroDb may have a file open at a time: dispose the first before calling this.
+static void ListCollections(string path)
+{
+    using var existing = FaroDb.Open(path);
+    foreach (string name in existing.CollectionNames)
+    {
+        Console.WriteLine(name);
+    }
+}
 ```
+
+Leave out both `Schema` and `FullTextField` to store vectors with an opaque payload (vector search only, no filters or hybrid search). `GetCollection` returns only collections opened in the current session; for a stored collection that has not been opened yet it throws and tells you to call `GetOrCreateCollection`, which supplies the payload serializer. Graph tunables are fixed at creation: reopening with a different `M` or `EfConstruction` throws, and `collection.Index.M` shows the stored value.
 
 Durability modes, from strongest to fastest:
 
@@ -258,7 +272,7 @@ Durability modes, from strongest to fastest:
 
 Open replays the WAL. An incomplete record at the very end (a crash during an append) is dropped and listed on `db.RecoveryReport` as a `TornTail`. Damage anywhere else is never silently skipped: a bad WAL frame followed by valid frames, a checkpoint page with a bad checksum and a damaged page table all make open throw `FaroCorruptionException` and leave the files untouched. `FaroDb.OpenWithRecovery(path, options, out var report)` opts in to salvaging the valid data; it keeps a `.wal.corrupt` copy of a damaged log and lists every skipped region in the report. Checkpoint and log carry a generation number, so a crash between installing a checkpoint and resetting the log is recognised (`StaleLog`) and the old log is not replayed twice.
 
-Vector pages of the checkpoint are memory-mapped; vectors added after the last checkpoint are held in arrays, and the persisted graph is loaded directly on reopen. The full byte layout is documented in [docs/file-format.md](docs/file-format.md). A checkpoint takes the database write lock, so searches and writes from other threads are safe during it: they wait until it finishes.
+Vector pages of the checkpoint are memory-mapped; vectors added after the last checkpoint are held in arrays. Reopen loads the stored graph instead of rebuilding it, then adds the reciprocal links the WAL does not record and re-links nodes that deletes left unreachable. The graph after a reopen is therefore not always identical to the one in memory before it, and approximate (HNSW) results can differ slightly between the two sessions; exact `FlatIndex` results do not. The full byte layout is documented in [docs/file-format.md](docs/file-format.md). A checkpoint takes the database write lock, so searches and writes from other threads are safe during it: they wait until it finishes.
 
 ## Distances
 

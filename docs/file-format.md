@@ -1,6 +1,6 @@
 # Faro file format (version 2)
 
-Faro persists one database as two files: a checkpoint (`knowledge.faro`) and its write-ahead log (`knowledge.faro.wal`). Both are versioned, little-endian and checksummed with CRC32C (Castagnoli, reflected polynomial `0x82F63B78`). The layout below is what the code in `src/Faro/Persistence` reads and writes; changing a byte offset requires a format version bump.
+Faro persists one database as two files: a checkpoint (`knowledge.faro`) and its write-ahead log (`knowledge.faro.wal`), plus an empty lock file (`knowledge.faro.lock`, see "Lock file"). Both are versioned, little-endian and checksummed with CRC32C (Castagnoli, reflected polynomial `0x82F63B78`). The layout below is what the code in `src/Faro/Persistence` reads and writes; changing a byte offset requires a format version bump.
 
 ## Goals
 
@@ -8,7 +8,7 @@ Faro persists one database as two files: a checkpoint (`knowledge.faro`) and its
 - Self-describing enough to reject unsupported versions and damaged pages cleanly.
 - Crash-safe: committed WAL records survive; a torn trailing write is ignored, truncated and reported on open.
 - Loud on damage: a damaged checkpoint page, page table or WAL record in the middle of the log is never mistaken for "absent" or "torn".
-- Deterministic: the same operation log on the same options produces byte-identical checkpoint files.
+- Deterministic: the same operation log on the same options produces byte-identical checkpoint files. (The in-memory graph after a reopen is not necessarily identical to the one before it: reopen completes reciprocal links and re-links unreachable nodes, see "Page contents" below.)
 
 ## Top-level layout
 
@@ -79,7 +79,7 @@ Page kinds: `1` collection definition, `2` vectors, `3` graph, `4` payloads, `5`
 - **Payload page**: record count, then per record: internal vector id, length-prefixed encoded key, length-prefixed serialized payload (UTF-8 JSON produced by a source-generated `JsonTypeInfo<T>`).
 - **Text page**: document count, then per document: id, token count, `(term, tf)` pairs, and the document length. BM25 is rebuilt from the typed payloads on materialisation so replay never needs a user-supplied serializer or tokenizer.
 
-HNSW adjacency pages are the authoritative graph on open: the stored per-layer neighbours and backbone links are loaded directly, so reopening an index is linear in the number of edges instead of rebuilding the graph from vectors. A WAL upsert records the links chosen for one newly inserted node but not the reciprocal links added to older nodes; open completes those asymmetric edges (and drops links to absent or tombstoned nodes) in a linear pass. See `HnswIndex.Restore` / `RestoreReciprocalLinks`.
+HNSW adjacency pages are the authoritative graph on open: the stored per-layer neighbours and backbone links are loaded directly, so reopening an index is linear in the number of edges instead of rebuilding the graph from vectors. A WAL upsert records the links chosen for one newly inserted node but not the reciprocal links added to older nodes; open completes those asymmetric edges (and drops links to absent or tombstoned nodes) in a linear pass, then re-links any live node that is no longer reachable from the entry point (delete repairs are not persisted). See `HnswIndex.Restore` / `RestoreReciprocalLinks` / `RepairUnreachableNodes`.
 
 ## Write-ahead log
 
@@ -154,6 +154,10 @@ Replaying a collection create for a collection that already exists with the same
 ## Checkpointing
 
 `FaroDb.Checkpoint()` collects the current state of every collection, writes all pages to `<path>.tmp` with the next generation number, flushes it to disk, then atomically replaces the main file (`File.Move(..., overwrite: true)`). Only then is the WAL reset, and its new header carries the same generation. A crash between the rename and the reset leaves a log with the previous generation, which the next open ignores (see "Checkpoint generations"). .NET has no portable way to `fsync` a directory, so on Linux a power loss right after the rename can still lose the rename itself; the generation check then reports the newer log as corruption instead of replaying it onto the wrong checkpoint. The old memory map is released before the replace and a new one is created afterwards; mapped vector slices are rebound to it. Reads (`Search`, `HybridSearch`, `GetByFilter`, `TryGet`, ...) hold the database read gate for their duration, so they are safe to run concurrently with a checkpoint: the checkpoint's write gate waits for in-flight reads before releasing the mapping.
+
+## Lock file
+
+`FaroDb.Open` creates `<path>.lock` (empty) and holds it open with an exclusive share mode until `Dispose`. A second `Open` of the same path, from this process or another, fails with `FaroDatabaseLockedException` instead of appending to the same WAL. The lock is released by the operating system when the process exits, so a crashed process never leaves the database locked; the file itself may stay behind and is harmless. On Linux and macOS .NET implements the exclusive share mode with an advisory `flock`, so it only stops other processes that also take the lock (every Faro version from 0.8.0 does).
 
 ## In-memory mode
 

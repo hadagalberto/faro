@@ -204,12 +204,26 @@ var docs = db.GetOrCreateCollection<string, Doc>("docs", new CollectionOptions<D
 });
 
 docs.Upsert("doc-1", embedding, doc);            // chaves int, long, Guid e string
-docs.UpsertBatch(itens);                          // inserts HNSW paralelizados
-await docs.UpsertAsync("doc-2", embedding, doc);  // variantes assíncronas com CancellationToken
+docs.UpsertBatch(itens);                          // inserts HNSW em paralelo; não é atômico, um fsync no fim
+await docs.UpsertAsync("doc-2", embedding, doc);  // *Async = a chamada síncrona no thread pool (sem I/O assíncrono)
 SearchHit<string>[] hits = docs.Search(queryEmbedding, k: 10);
 HybridHit<string>[] hybrid = docs.HybridSearch(queryEmbedding, "ação", k: 10);
 db.Checkpoint();                                  // arquivo temporário + rename atômico
+
+// Abrindo um arquivo existente: CollectionNames lista todas as coleções gravadas. Reabra cada uma com
+// GetOrCreateCollection e as mesmas opções; sem Index, M/EfConstruction gravados são mantidos.
+// Só um FaroDb pode abrir um arquivo por vez: descarte o primeiro antes de chamar esta função.
+static void ListarColecoes(string caminho)
+{
+    using var existente = FaroDb.Open(caminho);
+    foreach (string nome in existente.CollectionNames)
+    {
+        Console.WriteLine(nome);
+    }
+}
 ```
+
+Sem `Schema` e sem `FullTextField` a coleção guarda vetores com payload opaco (só busca vetorial, sem filtros nem busca híbrida). `GetCollection` só devolve coleções abertas na sessão atual; para uma coleção gravada que ainda não foi aberta ele lança exceção indicando `GetOrCreateCollection`, que fornece o serializer do payload. Os parâmetros do grafo são fixados na criação: reabrir com outro `M` ou `EfConstruction` lança exceção, e `collection.Index.M` mostra o valor gravado.
 
 Modos de durabilidade:
 
@@ -221,7 +235,7 @@ Modos de durabilidade:
 
 Na abertura o WAL é replayado. Um registro incompleto no fim do arquivo (crash durante uma escrita) é descartado e aparece em `db.RecoveryReport` como `TornTail`. Dano em qualquer outro lugar nunca é ignorado em silêncio: um frame inválido seguido de frames válidos, uma página de checkpoint com checksum errado ou uma tabela de páginas danificada fazem a abertura lançar `FaroCorruptionException` sem alterar os arquivos. `FaroDb.OpenWithRecovery(path, options, out var report)` recupera os dados válidos, guarda uma cópia `.wal.corrupt` do log danificado e lista cada região ignorada. Checkpoint e WAL têm um número de geração, então um crash entre instalar o checkpoint e zerar o log é reconhecido (`StaleLog`) e o log antigo não é aplicado duas vezes.
 
-As páginas de vetores do checkpoint são lidas via memory map. `FaroDb.InMemory()` oferece a mesma API sem arquivos. O formato binário está documentado em [docs/file-format.md](docs/file-format.md).
+As páginas de vetores do checkpoint são lidas via memory map. A reabertura carrega o grafo gravado e completa os links recíprocos e os nós que deleções deixaram inalcançáveis, então resultados aproximados (HNSW) podem diferir um pouco entre a sessão que gravou o arquivo e a que o reabriu. `FaroDb.InMemory()` oferece a mesma API sem arquivos. O formato binário está documentado em [docs/file-format.md](docs/file-format.md).
 
 ## Distâncias
 

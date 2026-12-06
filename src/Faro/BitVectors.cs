@@ -20,7 +20,7 @@ public static class BitVectors
     public static int WordsFor(int dimensions)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(dimensions);
-        return (dimensions + 63) >> 6;
+        return (int)(((long)dimensions + 63) >> 6);
     }
 
     /// <summary>Packs the sign bits of <paramref name="vector"/> into a newly allocated word array.</summary>

@@ -38,7 +38,7 @@ internal sealed class PersistedNode
         byte[] vector = reader.ReadBlob().ToArray();
         int[][] neighbors = ReadLayers(reader);
         int[][] backbone = ReadLayers(reader);
-        if (id < 0 || level < 0 || level > 24 || vector.Length == 0)
+        if (id < 0 || id == int.MaxValue || level < 0 || level > 24 || vector.Length == 0)
         {
             throw new InvalidDataException("invalid persisted node");
         }
@@ -69,22 +69,14 @@ internal sealed class PersistedNode
         }
     }
 
-    private static int[][] ReadLayers(ByteReader reader)
+    internal static int[][] ReadLayers(ByteReader reader)
     {
-        int count = reader.ReadInt32();
-        if (count < 0 || count > 25)
-        {
-            throw new InvalidDataException("invalid layer count");
-        }
+        int count = reader.ReadCount(sizeof(int), 25, "layer");
 
         var layers = new int[count][];
         for (int i = 0; i < count; i++)
         {
-            int size = reader.ReadInt32();
-            if (size < 0 || size > 1_000_000)
-            {
-                throw new InvalidDataException("invalid adjacency length");
-            }
+            int size = reader.ReadCount(sizeof(int), 1_000_000, "adjacency list");
 
             layers[i] = new int[size];
             for (int j = 0; j < size; j++)

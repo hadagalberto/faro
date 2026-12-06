@@ -61,9 +61,8 @@ internal sealed class PayloadStore<T>
         return _serializer.Serialize(payload);
     }
 
-    internal void Upsert(int id, T payload, byte[] serialized)
+    internal PreparedPayload<T> Prepare(T payload, byte[] serialized)
     {
-        ArgumentOutOfRangeException.ThrowIfNegative(id);
         ArgumentNullException.ThrowIfNull(payload);
         ArgumentNullException.ThrowIfNull(serialized);
 
@@ -73,8 +72,12 @@ internal sealed class PayloadStore<T>
             values.Add(name, definition.Extractor(payload));
         }
 
-        string? text = FullTextFieldName is { } field ? values[field].AsString() : null;
+        string[]? tokens = FullTextFieldName is { } field ? _tokenizer.Tokenize(values[field].AsString()) : null;
+        return new PreparedPayload<T>(payload, serialized, values, tokens);
+    }
 
+    internal void Upsert(int id, PreparedPayload<T> prepared)
+    {
         lock (_gate)
         {
             if (_records.TryGetValue(id, out PayloadRecord<T>? previous))
@@ -83,7 +86,7 @@ internal sealed class PayloadStore<T>
                 TextIndex.Remove(id);
             }
 
-            foreach ((string name, FieldValue value) in values)
+            foreach ((string name, FieldValue value) in prepared.Values)
             {
                 if (_indexes.TryGetValue(name, out IPayloadIndex? index))
                 {
@@ -102,12 +105,12 @@ internal sealed class PayloadStore<T>
                 }
             }
 
-            if (text is not null && FullTextFieldName is not null)
+            if (prepared.Tokens is not null)
             {
-                TextIndex.AddOrReplace(id, text, _tokenizer);
+                TextIndex.AddOrReplaceTokens(id, prepared.Tokens);
             }
 
-            _records[id] = new PayloadRecord<T>(id, payload, serialized, values);
+            _records[id] = new PayloadRecord<T>(id, prepared.Payload, prepared.Serialized, prepared.Values);
             _allIds.Add(id);
         }
     }
@@ -255,3 +258,6 @@ internal sealed class PayloadStore<T>
         public bool TryGet(string field, out FieldValue value) => Values.TryGetValue(field, out value);
     }
 }
+
+internal readonly record struct PreparedPayload<T>(
+    T Payload, byte[] Serialized, Dictionary<string, FieldValue> Values, string[]? Tokens) where T : class;

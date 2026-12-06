@@ -134,7 +134,9 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
         ThrowIfDeleted();
         FaroFilter faroFilter = Translate(filter);
         int skip = options?.Skip ?? 0;
-        var rows = new List<(TKey Key, TRecord Record)>(_collection.GetByFilter(faroFilter, top + skip));
+        cancellationToken.ThrowIfCancellationRequested();
+        var rows = new List<(TKey Key, TRecord Record)>(
+            _collection.GetByFilter(faroFilter, options?.OrderBy is not null ? int.MaxValue : AddSkip(top, skip)));
 
         if (options?.OrderBy is { } orderBy)
         {
@@ -258,7 +260,8 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
         SearchHit<TKey>[] hits = _collection.Search(vector, AddSkip(top, options?.Skip ?? 0), filter);
 
         foreach (VectorSearchResult<TRecord> result in Materialize(
-                     hits, options?.ScoreThreshold, options?.Skip ?? 0, top, options?.IncludeVectors ?? true, higherIsBetter: true))
+                     hits, options?.ScoreThreshold, options?.Skip ?? 0, top, options?.IncludeVectors ?? true,
+                     FaroVectorDataMapping.HigherIsBetter(_distanceFunction, _distance)))
         {
             yield return result;
         }

@@ -101,7 +101,7 @@ Both indexes accept an optional `Quantization` option. Searches score compact co
 
 ```csharp
 // Train on a representative sample (recommended for reproducible ranges).
-var scalar = ScalarQuantizer.Train(sample, Dimensions, Distance.Cosine, quantile: 0.995);
+var scalar = ScalarQuantizer.Train(sample, 768, Distance.Cosine, quantile: 0.995);
 var index = new HnswIndex(new HnswOptions
 {
     Dimensions = 768,
@@ -136,9 +136,6 @@ using Faro.Hybrid;
 using Faro.Payload;
 using System.Text.Json.Serialization;
 
-[JsonSerializable(typeof(Doc))]
-internal sealed partial class DocContext : JsonSerializerContext { }
-
 var schema = new PayloadSchema<Doc>()
     .Keyword("tenant", d => d.Tenant)
     .Numeric("year", d => d.Year)
@@ -161,6 +158,9 @@ SearchDecision decision = docs.LastDecision; // ExactCandidates or FilteredTrave
 
 HybridResult[] hybrid = docs.HybridSearch(
     queryEmbedding, "ação", k: 10, fusion: Fusion.Rrf(60));
+
+[JsonSerializable(typeof(Doc))]
+internal sealed partial class DocContext : JsonSerializerContext { }
 ```
 
 Filters are immutable and composable with `&`, `|` and `!`. The planner estimates selectivity from the payload indexes: a filter matching few vectors is scored exactly over its candidate ids; a broad filter traverses the HNSW graph with the predicate applied during traversal and an adaptive beam (`baseEf / selectivity`, capped). BM25 tokenization normalizes Unicode, folds accents ("ação" matches "acao") and removes English/Portuguese stopwords. Fusion is reciprocal rank fusion (Cormack et al., 2009) or min-max normalized weighted score fusion.
@@ -172,20 +172,7 @@ Filters are immutable and composable with `&`, `|` and `!`. The planner estimate
 ```csharp
 using Faro.VectorData;
 using Microsoft.Extensions.VectorData;
-
-[JsonSerializable(typeof(Article))]
-internal sealed partial class ArticleContext : JsonSerializerContext { }
-
-public sealed class Article
-{
-    [VectorStoreKey] public string Id { get; set; } = "";
-    [VectorStoreData(IsIndexed = true)] public string Tenant { get; set; } = "";
-    [VectorStoreData(IsIndexed = true)] public int Year { get; set; }
-    [VectorStoreData(IsIndexed = true)] public string[] Tags { get; set; } = [];
-    [VectorStoreData(IsFullTextIndexed = true)] public string Text { get; set; } = "";
-    [VectorStoreVector(768, DistanceFunction = DistanceFunction.CosineSimilarity)]
-    public float[] Vector { get; set; } = [];
-}
+using System.Text.Json.Serialization;
 
 using var store = FaroVectorStore.InMemory(new FaroVectorStoreOptions
 {
@@ -207,6 +194,20 @@ await foreach (var result in hybrid.HybridSearchAsync(queryEmbedding, ["ação",
 {
     Console.WriteLine(result.Record.Id);
 }
+
+public sealed class Article
+{
+    [VectorStoreKey] public string Id { get; set; } = "";
+    [VectorStoreData(IsIndexed = true)] public string Tenant { get; set; } = "";
+    [VectorStoreData(IsIndexed = true)] public int Year { get; set; }
+    [VectorStoreData(IsIndexed = true)] public string[] Tags { get; set; } = [];
+    [VectorStoreData(IsFullTextIndexed = true)] public string Text { get; set; } = "";
+    [VectorStoreVector(768, DistanceFunction = DistanceFunction.CosineSimilarity)]
+    public float[] Vector { get; set; } = [];
+}
+
+[JsonSerializable(typeof(Article))]
+internal sealed partial class ArticleContext : JsonSerializerContext { }
 ```
 
 The LINQ translator supports `&&`, `||`, `!`, equality/inequality, numeric ranges, bare bool fields and `Contains` on tag/keyword fields (in either direction), with captured values inlined by the abstractions' preprocessing visitor. Unsupported expressions throw `NotSupportedException` instead of being silently ignored.
@@ -215,12 +216,12 @@ The LINQ translator supports `&&`, `||`, `!`, equality/inequality, numeric range
 
 ## Database, persistence and durability
 
-`FaroDb` is the database layer around the indexes. One call opens (or creates) a `.faro` checkpoint plus its `.faro.wal` log; `FaroDb.InMemory()` gives the same API with no files.
+`FaroDb` is the database layer around the indexes. Set `databasePath` to a local path such as `knowledge.faro`. One call opens (or creates) the checkpoint plus its `.faro.wal` log; `FaroDb.InMemory()` gives the same API with no files.
 
 ```csharp
 using Faro;
 
-using var db = FaroDb.Open("knowledge.faro", new FaroOptions
+using var db = FaroDb.Open(databasePath, new FaroOptions
 {
     Durability = Durability.Batched, // Always | Batched (default) | None
 });

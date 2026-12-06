@@ -56,7 +56,7 @@ public class WalDurabilityTests : PersistenceTestBase
     }
 
     [Fact]
-    public void KillDuringSingleUpserts_EveryAcknowledgedKeySurvives()
+    public async Task KillDuringSingleUpserts_EveryAcknowledgedKeySurvives()
     {
         // A plain kill (TerminateProcess / SIGKILL) in the middle of writes, repeated. The worker
         // prints each key after Upsert returns; every printed key must be there after reopen.
@@ -79,19 +79,26 @@ public class WalDurabilityTests : PersistenceTestBase
             using (Process child = Process.Start(CrashWorkerProcess.StartInfo(
                 path, ((int)Durability.Batched).ToString(), nextKey.ToString(), "upsert-forever"))!)
             {
-                string? line;
-                while ((line = child.StandardOutput.ReadLine()) is not null)
+                using CancellationTokenSource deadline = CrashWorkerProcess.Deadline();
+                Task<string> errors = CrashWorkerProcess.Capture(child.StandardError, deadline.Token);
+                try
                 {
-                    lastAcknowledged = int.Parse(line);
-                    if (lastAcknowledged >= target)
+                    string? line;
+                    while ((line = await CrashWorkerProcess.ReadStatus(child.StandardOutput, deadline.Token)) is not null)
                     {
-                        break;
+                        lastAcknowledged = int.Parse(line);
+                        if (lastAcknowledged >= target)
+                        {
+                            break;
+                        }
                     }
                 }
+                finally
+                {
+                    CrashWorkerProcess.KillIfRunning(child);
+                }
 
-                child.Kill(entireProcessTree: true);
-                child.WaitForExit();
-                Assert.True(lastAcknowledged >= target, "worker exited before reaching the target: " + child.StandardError.ReadToEnd());
+                Assert.True(lastAcknowledged >= target, "worker exited before reaching the target: " + await errors);
             }
 
             using (var db = FaroDb.Open(path))
@@ -154,6 +161,78 @@ public class WalDurabilityTests : PersistenceTestBase
         Assert.Equal(11, final.Count);
         Assert.True(final.ContainsKey(100));
         Assert.False(reopened.RecoveryReport.HasIssues);
+    }
+
+    [Fact]
+    public void ValidFrameBetweenDamageAndTornTailPreventsTruncation()
+    {
+        // docs/file-format.md: a valid frame anywhere after damage makes it mid-log damage.
+        string path = WriteFiftyRecords();
+        string walPath = path + WalFile.Suffix;
+        byte[] damaged = FlipInsideRecord(walPath, key: 47);
+        int lastStart = WalFrames(damaged)[^1].Start;
+        byte[] torn = damaged[..(lastStart + 3)];
+        File.WriteAllBytes(walPath, torn);
+
+        Assert.Throws<FaroCorruptionException>(() => FaroDb.Open(path));
+        Assert.Equal(torn, File.ReadAllBytes(walPath));
+    }
+
+    [Fact]
+    public void CheckpointCanPersistAWalPrefixWithOutOfOrderInsertIds()
+    {
+        // SPEC §6: a completed parallel insert may reach the WAL while a lower-id writer is
+        // still in progress. This fixture keeps only the create and the higher-id upsert.
+        string path = DbPath();
+        using (var db = FaroDb.Open(path))
+        {
+            var docs = db.GetOrCreateCollection("docs", Options());
+            docs.Upsert(7, OneHot(0), MakeDoc(7));
+            docs.Upsert(8, OneHot(1), MakeDoc(8));
+        }
+
+        string walPath = path + ".wal";
+        byte[] wal = File.ReadAllBytes(walPath);
+        var frames = WalFrames(wal);
+        using (FileStream file = File.Create(walPath))
+        {
+            file.Write(wal.AsSpan(0, frames[1].Start));
+            file.Write(wal.AsSpan(frames[2].Start));
+        }
+
+        using (var replayed = FaroDb.Open(path))
+        {
+            Assert.Equal(8, Assert.Single(replayed.GetOrCreateCollection("docs", Options()).Keys));
+            replayed.Checkpoint();
+        }
+
+        using var reopened = FaroDb.Open(path);
+        var loaded = reopened.GetOrCreateCollection("docs", Options());
+        Assert.Equal(8, Assert.Single(loaded.Keys));
+        Assert.Equal(1, Assert.Single(loaded.Index.Search(OneHot(1), 1)).Id);
+    }
+
+    [Fact]
+    public void ChecksumValidUpsertWithMismatchedOwnerFailsDuringOpen()
+    {
+        // docs/file-format.md: each upsert carries a complete node and that node's record.
+        string path = DbPath();
+        using (var db = FaroDb.Open(path))
+        {
+            db.GetOrCreateCollection("docs", Options()).Upsert(7, OneHot(4), MakeDoc(7));
+        }
+
+        string walPath = path + WalFile.Suffix;
+        byte[] wal = File.ReadAllBytes(walPath);
+        (int start, int length) = WalFrames(wal)[1];
+        Span<byte> payload = wal.AsSpan(start + 9, length);
+        // Changing only the node id leaves its serialized record's internal id at zero.
+        BinaryPrimitives.WriteInt32LittleEndian(payload[4..], 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(wal.AsSpan(start + 4), Crc32C.Compute(wal.AsSpan(start + 8, length + 1)));
+        File.WriteAllBytes(walPath, wal);
+
+        Assert.Throws<FaroCorruptionException>(() => FaroDb.Open(path));
+        Assert.Equal(wal, File.ReadAllBytes(walPath));
     }
 
     [Fact]

@@ -9,7 +9,7 @@ internal interface IPersistedCollection
 {
     int CollectionId { get; }
     Bm25Snapshot GetTextSnapshot();
-    void Rebind(MappedVectorRegion region);
+    void Rebind(MappedVectorRegion region, IReadOnlyDictionary<int, long> offsets);
 }
 
 /// <summary>
@@ -88,18 +88,8 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         }
 
         string walPath = path! + WalFile.Suffix;
-        WalReplay replay = WalFile.Scan(
-            walPath, options.TruncateTornTail, options.Recovery, _recoveryReport, _generation);
-        long unapplied = Replay(replay, options.Recovery);
-        if (unapplied >= 0)
-        {
-            // Salvage only (strict recovery threw): keep the applied prefix and cut the log at the
-            // record that could not be applied, so later appends are not hidden behind it.
-            WalFile.DiscardFrom(walPath, unapplied, options.TruncateTornTail);
-            replay.ValidLength = unapplied;
-        }
-
-        _wal = new WalFile(walPath, options.Durability, replay, _generation);
+        WalReplay replay = WalFile.Scan(walPath, options.Recovery, _recoveryReport, _generation, Replay);
+        _wal = new WalFile(walPath, options.Durability, replay, _generation, options.TruncateTornTail);
 
         if (File.Exists(path!) && new FileInfo(path!).Length > 0)
         {
@@ -280,18 +270,18 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                     fields,
                     schema.FullTextFieldName);
 
-                if (definitionFromDisk is null)
-                {
-                    _state.Add(definition);
-                    AppendCreate(definition);
-                }
-
-                _state.TryGet(name, out CollectionState? collectionState);
+                CollectionState collectionState = existingState ?? new CollectionState(definition);
                 FaroDbCollection<TKey, TPayload> collection = typeof(TKey) == typeof(int)
                     ? (FaroDbCollection<TKey, TPayload>)(object)new FaroDbCollection<TPayload>(
-                        this, collectionState!, definition, schema, serializer, options)
+                        this, collectionState, definition, schema, serializer, options)
                     : new FaroDbCollection<TKey, TPayload>(
-                        this, collectionState!, definition, schema, serializer, options);
+                        this, collectionState, definition, schema, serializer, options);
+                if (definitionFromDisk is null)
+                {
+                    AppendCreate(definition);
+                    _state.Add(collectionState);
+                }
+
                 _collections.Add(name, collection);
                 return collection;
             }
@@ -422,25 +412,33 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                 }
 
                 ulong databaseId = _state.ComputeDatabaseId();
-                _mapped?.Dispose();
-                _mapped = null;
-
                 // Improvement item 4: the new checkpoint and the reset log carry the same, newer
                 // generation. A crash between the rename and the reset leaves a log with the old
                 // generation, which the next open recognises as already checkpointed.
                 ulong generation = _generation + 1;
-                Faro.Persistence.Checkpoint.Write(
-                    Path!, databaseId, generation, _state.Snapshot(), text, TestHooks.AfterCheckpointRename);
-                _generation = generation;
-                _wal.ResetAfterCheckpoint(generation);
+                bool hadMapping = _mapped is not null;
+                try
+                {
+                    Faro.Persistence.Checkpoint.Write(Path!, databaseId, generation, _state.Snapshot(), text, () =>
+                    {
+                        // Windows requires the previous mapping to be closed before replacement.
+                        _mapped?.Dispose();
+                        _mapped = null;
+                    });
+                }
+                catch when (hadMapping && _mapped is null)
+                {
+                    // The rename failed. The old file and its offsets still describe the vectors.
+                    RebindCheckpoint(collections);
+                    throw;
+                }
 
-                _mapped = new MappedVectorRegion(Path!);
+                _generation = generation;
                 _vectorOffsets = Faro.Persistence.Checkpoint.ReadVectorOffsets(
                     Path!, Options.Recovery, _recoveryReport);
-                foreach (IPersistedCollection collection in collections)
-                {
-                    collection.Rebind(_mapped);
-                }
+                RebindCheckpoint(collections);
+                TestHooks.AfterCheckpointRename?.Invoke();
+                _wal.ResetAfterCheckpoint(generation);
             }
             finally
             {
@@ -454,10 +452,28 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
     public Task CheckpointAsync(CancellationToken cancellationToken = default) =>
         Task.Run(Checkpoint, cancellationToken);
 
+    private void RebindCheckpoint(List<IPersistedCollection> collections)
+    {
+        _mapped = new MappedVectorRegion(Path!);
+        foreach (IPersistedCollection collection in collections)
+        {
+            collection.Rebind(_mapped, VectorOffsets(collection.CollectionId));
+        }
+    }
+
     internal IReadOnlyDictionary<int, long> VectorOffsets(int collectionId) =>
         _vectorOffsets.TryGetValue(collectionId, out Dictionary<int, long>? offsets)
             ? offsets
             : new Dictionary<int, long>();
+
+    internal void ValidateCollection(CollectionState collection)
+    {
+        ThrowIfDisposed();
+        if (!_state.TryGet(collection.Definition.Id, out CollectionState? current) || !ReferenceEquals(current, collection))
+        {
+            throw new InvalidOperationException($"collection '{collection.Definition.Name}' has been deleted");
+        }
+    }
 
     internal void AppendUpsert(int collectionId, PersistedNode node, PersistedRecord record)
     {
@@ -511,112 +527,106 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         _wal.Append(4, payload);
     }
 
-    /// <summary>
-    /// Applies WAL records in order. Returns -1 when every record applied, or the file offset of the
-    /// first record that could not be applied (salvage mode only; strict mode throws).
-    /// </summary>
-    private long Replay(WalReplay replay, CheckpointRecovery recovery)
+    /// <summary>Validates and applies one checksummed WAL record.</summary>
+    private void Replay(WalRecord record)
     {
-        foreach (WalRecord record in replay.Records)
+        var reader = new ByteReader(record.Payload);
+        switch (record.Type)
         {
-            var reader = new ByteReader(record.Payload);
-            try
+            case 1:
             {
-                switch (record.Type)
+                int id = reader.ReadInt32();
+                CollectionDefinition definition = CollectionDefinition.Read(reader);
+                reader.RequireEnd();
+                if (definition.Id != id)
                 {
-                    case 1:
-                    {
-                        int id = reader.ReadInt32();
-                        CollectionDefinition definition = CollectionDefinition.Read(reader);
-                        if (definition.Id != id)
-                        {
-                            throw new InvalidDataException(
-                                $"create record for collection id {id} carries definition id {definition.Id}");
-                        }
-
-                        // Improvement item 4 (second safety net): re-creating a collection that is
-                        // already present with the same id and name is a no-op. A different
-                        // collection under the same name cannot come from a valid log.
-                        if (_state.TryGet(id, out CollectionState? sameId))
-                        {
-                            if (sameId!.Definition.Name != definition.Name)
-                            {
-                                throw new InvalidDataException(
-                                    $"create record for collection id {id} ('{definition.Name}') conflicts with '{sameId.Definition.Name}'");
-                            }
-                        }
-                        else if (_state.TryGet(definition.Name, out CollectionState? sameName))
-                        {
-                            throw new InvalidDataException(
-                                $"create record for collection '{definition.Name}' (id {id}) conflicts with existing id {sameName!.Definition.Id}");
-                        }
-                        else
-                        {
-                            _state.Add(definition);
-                        }
-
-                        break;
-                    }
-
-                    case 2:
-                    {
-                        int collectionId = reader.ReadInt32();
-                        PersistedNode node = PersistedNode.Read(reader);
-                        PersistedRecord persisted = PersistedRecord.Read(reader);
-                        if (_state.TryGet(collectionId, out CollectionState? state))
-                        {
-                            state!.ApplyUpsert(node, persisted);
-                            _walUpdatedNodes.Add((collectionId, node.Id));
-                        }
-
-                        break;
-                    }
-
-                    case 3:
-                    {
-                        int collectionId = reader.ReadInt32();
-                        int nodeId = reader.ReadInt32();
-                        if (_state.TryGet(collectionId, out CollectionState? state))
-                        {
-                            state!.ApplyDelete(nodeId);
-                        }
-
-                        break;
-                    }
-
-                    case 4:
-                    {
-                        // Collection deletion (idempotent). Upserts replayed before this record for
-                        // the same id are discarded with the collection state; later ones are
-                        // ignored because the id no longer exists.
-                        int collectionId = reader.ReadInt32();
-                        _state.Remove(collectionId);
-                        break;
-                    }
-
-                    default:
-                        // Unknown record types are ignored; their CRC was already verified.
-                        break;
-                }
-            }
-            catch (InvalidDataException error)
-            {
-                // A CRC-valid but structurally invalid payload is corruption, not a skipped
-                // record: applying later records would apply operations out of their prefix.
-                string reason = $"WAL record type {record.Type} at offset {record.Offset} cannot be applied: {error.Message}";
-                _recoveryReport.Add(0, -1, record.Offset, record.Payload.Length + 9L, reason);
-                if (recovery == CheckpointRecovery.Fail)
-                {
-                    throw new FaroCorruptionException(
-                        reason + ". The file was left untouched; open with CheckpointRecovery.Salvage to keep the records before it",
-                        error);
+                    throw new InvalidDataException(
+                        $"create record for collection id {id} carries definition id {definition.Id}");
                 }
 
-                return record.Offset;
+                // Improvement item 4 (second safety net): re-creating a collection that is
+                // already present with the same id and name is a no-op. A different
+                // collection under the same name cannot come from a valid log.
+                if (_state.TryGet(id, out CollectionState? sameId))
+                {
+                    if (sameId!.Definition.Name != definition.Name)
+                    {
+                        throw new InvalidDataException(
+                            $"create record for collection id {id} ('{definition.Name}') conflicts with '{sameId.Definition.Name}'");
+                    }
+                }
+                else if (_state.TryGet(definition.Name, out CollectionState? sameName))
+                {
+                    throw new InvalidDataException(
+                        $"create record for collection '{definition.Name}' (id {id}) conflicts with existing id {sameName!.Definition.Id}");
+                }
+                else
+                {
+                    _state.Add(definition);
+                }
+
+                break;
             }
+
+            case 2:
+            {
+                int collectionId = reader.ReadInt32();
+                PersistedNode node = PersistedNode.Read(reader);
+                PersistedRecord persisted = PersistedRecord.Read(reader);
+                reader.RequireEnd();
+                if (node.Deleted || node.Id != persisted.InternalId)
+                {
+                    throw new InvalidDataException("upsert node must be live and own its payload");
+                }
+
+                if (_state.TryGet(collectionId, out CollectionState? state))
+                {
+                    if (node.Vector.Length != state!.Definition.VectorByteLength)
+                    {
+                        throw new InvalidDataException("upsert vector length differs from the collection definition");
+                    }
+
+                    persisted.ValidateKey(state.Definition.KeyKind);
+                    state.ApplyUpsert(node, persisted, validateIdentity: true);
+                    _walUpdatedNodes.Add((collectionId, node.Id));
+                }
+
+                break;
+            }
+
+            case 3:
+            {
+                int collectionId = reader.ReadInt32();
+                int nodeId = reader.ReadInt32();
+                reader.RequireEnd();
+                if (nodeId < 0)
+                {
+                    throw new InvalidDataException("delete node id is negative");
+                }
+
+                if (_state.TryGet(collectionId, out CollectionState? state))
+                {
+                    state!.ApplyDelete(nodeId);
+                }
+
+                break;
+            }
+
+            case 4:
+            {
+                // Collection deletion (idempotent). Upserts replayed before this record for
+                // the same id are discarded with the collection state; later ones are
+                // ignored because the id no longer exists.
+                int collectionId = reader.ReadInt32();
+                reader.RequireEnd();
+                _state.Remove(collectionId);
+                break;
+            }
+
+            default:
+                // Unknown record types are ignored; their CRC was already verified.
+                break;
         }
-
-        return -1;
     }
 
     private void ValidateRequestedDefinition<TKey, TPayload>(string name, CollectionOptions<TPayload> options)

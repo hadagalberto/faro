@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using Xunit;
 
 namespace Faro.Tests.Persistence;
@@ -27,6 +28,7 @@ internal static class CrashWorkerProcess
         var start = new ProcessStartInfo("dotnet")
         {
             UseShellExecute = false,
+            CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
@@ -50,15 +52,83 @@ internal static class CrashWorkerProcess
     }
 
     /// <summary>Runs the worker to completion and returns its exit code and output.</summary>
-    internal static (int ExitCode, string Output) Run(params string[] arguments)
+    internal static (int ExitCode, string Output) Run(params string[] arguments) => Run(StartInfo(arguments));
+
+    internal static (int ExitCode, string Output) Run(ProcessStartInfo start)
     {
-        using Process? child = Process.Start(StartInfo(arguments));
+        using Process? child = Process.Start(start);
         Assert.NotNull(child);
-        Task<string> stdout = child.StandardOutput.ReadToEndAsync(TestContext.Current.CancellationToken);
-        Task<string> stderr = child.StandardError.ReadToEndAsync(TestContext.Current.CancellationToken);
-        Assert.True(child.WaitForExit(TimeSpan.FromMinutes(3)), "crash worker timed out");
-        child.WaitForExit();
-        return (child.ExitCode, stdout.GetAwaiter().GetResult() + stderr.GetAwaiter().GetResult());
+        using CancellationTokenSource deadline = Deadline();
+        try
+        {
+            Task<string> stdout = Capture(child.StandardOutput, deadline.Token);
+            Task<string> stderr = Capture(child.StandardError, deadline.Token);
+            child.WaitForExitAsync(deadline.Token).GetAwaiter().GetResult();
+            return (child.ExitCode, stdout.GetAwaiter().GetResult() + stderr.GetAwaiter().GetResult());
+        }
+        finally
+        {
+            KillIfRunning(child);
+        }
+    }
+
+    internal static CancellationTokenSource Deadline()
+    {
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(1));
+        return deadline;
+    }
+
+    internal static void KillIfRunning(Process child)
+    {
+        if (!child.HasExited)
+        {
+            try
+            {
+                child.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException) when (child.HasExited)
+            {
+            }
+        }
+
+        Assert.True(child.WaitForExit(TimeSpan.FromSeconds(10)), "crash worker did not exit");
+    }
+
+    internal static async Task<string> Capture(StreamReader reader, CancellationToken token)
+    {
+        const int Limit = 8 * 1024;
+        var buffer = new char[1024];
+        var output = new StringBuilder();
+        int read;
+        while ((read = await reader.ReadAsync(buffer.AsMemory(), token).ConfigureAwait(false)) != 0)
+        {
+            output.Append(buffer, 0, Math.Min(read, Limit - output.Length));
+        }
+
+        return output.ToString();
+    }
+
+    internal static async Task<string?> ReadStatus(StreamReader reader, CancellationToken token)
+    {
+        var line = new char[64];
+        int written = 0;
+        while (written < line.Length)
+        {
+            if (await reader.ReadAsync(line.AsMemory(written, 1), token).ConfigureAwait(false) == 0)
+            {
+                return written == 0 ? null : new string(line, 0, written);
+            }
+
+            if (line[written] == '\n')
+            {
+                return new string(line, 0, written).TrimEnd('\r');
+            }
+
+            written++;
+        }
+
+        throw new InvalidDataException("crash worker status exceeded its line limit");
     }
 
     internal static string RepositoryRoot()

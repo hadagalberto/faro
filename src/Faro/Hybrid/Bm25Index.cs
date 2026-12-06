@@ -29,9 +29,9 @@ public sealed class Bm25Index
     /// <exception cref="ArgumentOutOfRangeException">A parameter is outside its valid range.</exception>
     public Bm25Index(double k1 = 1.5, double b = 0.75)
     {
-        if (double.IsNaN(k1) || k1 <= 0)
+        if (!double.IsFinite(k1) || k1 <= 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(k1), k1, "k1 must be positive.");
+            throw new ArgumentOutOfRangeException(nameof(k1), k1, "k1 must be finite and positive.");
         }
 
         if (double.IsNaN(b) || b < 0 || b > 1)
@@ -67,7 +67,11 @@ public sealed class Bm25Index
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(tokenizer);
 
-        string[] tokens = tokenizer.Tokenize(text);
+        AddOrReplaceTokens(docId, tokenizer.Tokenize(text));
+    }
+
+    internal void AddOrReplaceTokens(int docId, string[] tokens)
+    {
         lock (_gate)
         {
             RemoveLocked(docId);
@@ -327,8 +331,13 @@ public sealed class Bm25Index
             }
 
             double idf = Math.Log(1.0 + (n - df + 0.5) / (df + 0.5));
-            double denominator = tf + _k1 * (1.0 - _b + _b * length / avgLength);
-            score += idf * (tf * (_k1 + 1.0) / denominator);
+            double normalization = 1.0 - _b + _b * length / avgLength;
+            double numerator = tf * (_k1 + 1.0);
+            double denominator = tf + _k1 * normalization;
+            double weight = double.IsFinite(numerator) && double.IsFinite(denominator)
+                ? numerator / denominator
+                : tf * (1.0 + 1.0 / _k1) / (tf / _k1 + normalization);
+            score += idf * weight;
         }
 
         return score;

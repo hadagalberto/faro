@@ -63,6 +63,16 @@ public sealed class FaroCollection<T>
         IPayloadSerializer<T> serializer,
         HnswIndex index,
         CollectionOptions? options = null)
+        : this(schema, serializer, index, options, bm25: null)
+    {
+    }
+
+    internal FaroCollection(
+        PayloadSchema<T> schema,
+        IPayloadSerializer<T> serializer,
+        HnswIndex index,
+        CollectionOptions? options,
+        Bm25Index? bm25)
     {
         ArgumentNullException.ThrowIfNull(schema);
         ArgumentNullException.ThrowIfNull(serializer);
@@ -91,8 +101,8 @@ public sealed class FaroCollection<T>
         _hybridMultiplier = options.HybridCandidateMultiplier;
         _minHybridCandidates = options.MinHybridCandidates;
 
-        var bm25 = new Bm25Index(options.Bm25K1 ?? 1.5, options.Bm25B ?? 0.75);
-        _payloads = new PayloadStore<T>(schema, serializer, _tokenizer, bm25);
+        _payloads = new PayloadStore<T>(schema, serializer, _tokenizer,
+            bm25 ?? new Bm25Index(options.Bm25K1 ?? 1.5, options.Bm25B ?? 0.75));
         LastDecision = new SearchDecision(
             SearchStrategy.FilteredTraversal,
             0,
@@ -139,24 +149,21 @@ public sealed class FaroCollection<T>
         ArgumentNullException.ThrowIfNull(payload);
         // Serialize before touching the graph: a serializer failure must not leave an orphan
         // vector with no payload behind.
-        return AddCore(vector, payload, _payloads.Serialize(payload));
+        return AddCore(vector, PreparePayload(payload, _payloads.Serialize(payload)));
     }
 
-    /// <summary>Adds a vector using payload bytes that have already been serialized.</summary>
-    internal int AddCore(ReadOnlySpan<float> vector, T payload, byte[] serialized)
+    internal PreparedPayload<T> PreparePayload(T payload, byte[] serialized) => _payloads.Prepare(payload, serialized);
+
+    /// <summary>Adds a vector using a payload whose selectors and tokenizer have already run.</summary>
+    internal int AddCore(ReadOnlySpan<float> vector, PreparedPayload<T> payload)
     {
         int id = _index.Add(vector);
-        _payloads.Upsert(id, payload, serialized);
+        _payloads.Upsert(id, payload);
         return id;
     }
 
     /// <summary>Replaces the payload of an existing id without touching its vector or graph links.</summary>
-    internal void ReplacePayload(int id, T payload, byte[] serialized)
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        ArgumentNullException.ThrowIfNull(serialized);
-        _payloads.Upsert(id, payload, serialized);
-    }
+    internal void ReplacePayload(int id, PreparedPayload<T> payload) => _payloads.Upsert(id, payload);
 
     /// <summary>Removes a vector and all its payload/text index entries.</summary>
     /// <param name="id">The id returned by <see cref="Add"/>.</param>
@@ -210,9 +217,11 @@ public sealed class FaroCollection<T>
             return _index.Search(query, k, ef);
         }
 
+        _index.ValidateQuery(query);
         _payloads.ValidateFields(filter);
         HashSet<int> candidates = _payloads.Evaluate(filter);
-        SearchDecision decision = _planner.Plan(candidates.Count, _index.LiveCount, ef);
+        // A concurrent delete can lower LiveCount after the candidate snapshot was captured.
+        SearchDecision decision = _planner.Plan(candidates.Count, Math.Max(candidates.Count, _index.LiveCount), ef);
         LastDecision = decision;
 
         if (candidates.Count == 0)
@@ -257,6 +266,11 @@ public sealed class FaroCollection<T>
 
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(k);
         ArgumentNullException.ThrowIfNull(text);
+        _index.ValidateQuery(query);
+        if (efSearch is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(efSearch), "efSearch must be positive.");
+        }
 
         fusion ??= Fusion.Rrf();
         int candidateLimit = (int)Math.Min(int.MaxValue, Math.Max((long)k * _hybridMultiplier, _minHybridCandidates));

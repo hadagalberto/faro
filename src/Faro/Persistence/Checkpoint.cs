@@ -60,7 +60,7 @@ internal static class Checkpoint
         ulong generation,
         CollectionState[] collections,
         IReadOnlyDictionary<int, Bm25Snapshot> textSnapshots,
-        Action? afterRename = null)
+        Action beforeRename)
     {
         var pages = new List<(byte Kind, int CollectionId, byte[] Data)>();
         foreach (CollectionState collection in collections)
@@ -73,10 +73,19 @@ internal static class Checkpoint
             PersistedNode[] nodes = collection.SnapshotNodes();
             var vectors = new ByteWriter();
             var graph = new ByteWriter();
-            vectors.WriteInt32(nodes.Length);
-            graph.WriteInt32(nodes.Length);
-            foreach (PersistedNode node in nodes)
+            int slots = nodes.Length == 0 ? 0 : checked(nodes[^1].Id + 1);
+            vectors.WriteInt32(slots);
+            graph.WriteInt32(slots);
+            byte[]? emptyVector = null;
+            int next = 0;
+            for (int slot = 0; slot < slots; slot++)
             {
+                // Parallel inserts can acknowledge higher ids first. A recovered prefix can
+                // therefore have holes. Checkpoint them as unkeyed tombstones to preserve ids
+                // and keep the existing dense checkpoint layout readable by older releases.
+                PersistedNode node = next < nodes.Length && nodes[next].Id == slot
+                    ? nodes[next++]
+                    : new PersistedNode(slot, 0, true, emptyVector ??= new byte[checked((int)collection.Definition.VectorByteLength)], [], []);
                 // Keep vector bytes and topology in separate pages so mmap reads never pull in
                 // adjacency data, and page sizes stay deterministic for identical operation logs.
                 vectors.WriteInt32(node.Id);
@@ -168,8 +177,8 @@ internal static class Checkpoint
             stream.Flush(flushToDisk: true);
         }
 
+        beforeRename();
         File.Move(temporary, path, overwrite: true);
-        afterRename?.Invoke();
     }
 
     /// <summary>Validated header fields and the raw page table.</summary>
@@ -358,9 +367,12 @@ internal static class Checkpoint
                         // Text pages are validated for integrity; BM25 itself is rebuilt from the
                         // typed payloads when a collection is materialised, keeping replay
                         // independent of a user-supplied tokenizer.
+                        ValidateTextPage(reader);
                         pages.HasText = true;
                         break;
                 }
+
+                reader.RequireEnd();
             }
             catch (InvalidDataException error)
             {
@@ -404,7 +416,7 @@ internal static class Checkpoint
 
             if (problem is null)
             {
-                problem = ValidateRecords(joined!, pages.Records!);
+                problem = ValidateRecords(joined!, pages.Records!, pages.Definition!.KeyKind);
                 problemKind = PagePayload;
             }
 
@@ -458,7 +470,7 @@ internal static class Checkpoint
             }
         }
 
-        int expectedBytes = ExpectedVectorBytes(definition);
+        long expectedBytes = definition.VectorByteLength;
         var joined = new PersistedNode[vectorNodes.Count];
         var ids = new HashSet<int>();
         for (int i = 0; i < vectorNodes.Count; i++)
@@ -486,7 +498,7 @@ internal static class Checkpoint
     }
 
     /// <summary>Every payload record must belong to a distinct live node and carry a distinct key.</summary>
-    private static string? ValidateRecords(PersistedNode[] nodes, PersistedRecord[] records)
+    private static string? ValidateRecords(PersistedNode[] nodes, PersistedRecord[] records, KeyKind keyKind)
     {
         var live = new HashSet<int>();
         foreach (PersistedNode node in nodes)
@@ -501,6 +513,15 @@ internal static class Checkpoint
         var keys = new HashSet<string>(StringComparer.Ordinal);
         foreach (PersistedRecord record in records)
         {
+            try
+            {
+                record.ValidateKey(keyKind);
+            }
+            catch (InvalidDataException error)
+            {
+                return $"malformed key for node {record.InternalId}: {error.Message}";
+            }
+
             if (!live.Contains(record.InternalId))
             {
                 return $"payload record for internal id {record.InternalId} has no live node";
@@ -512,7 +533,7 @@ internal static class Checkpoint
             }
         }
 
-        return null;
+        return owners.Count == live.Count ? null : "missing payload record for a live node";
     }
 
     /// <summary>
@@ -662,18 +683,9 @@ internal static class Checkpoint
         }
     }
 
-    private static int ExpectedVectorBytes(CollectionDefinition definition) =>
-        definition.Distance == Distance.Hamming
-            ? BitVectors.WordsFor(definition.Dimensions) * sizeof(ulong)
-            : definition.Dimensions * sizeof(float);
-
     private static List<PersistedNode> ReadVectorPage(ByteReader reader)
     {
-        int count = reader.ReadInt32();
-        if (count < 0 || count > 50_000_000)
-        {
-            throw new InvalidDataException("invalid node count");
-        }
+        int count = reader.ReadCount(13, 50_000_000, "node");
 
         var nodes = new List<PersistedNode>(count);
         for (int i = 0; i < count; i++)
@@ -682,9 +694,9 @@ internal static class Checkpoint
             int level = reader.ReadInt32();
             bool isDeleted = reader.ReadBool();
             byte[] vector = reader.ReadBlob().ToArray();
-            if (id < 0 || id >= count)
+            if (id < 0 || id >= count || level is < 0 or > 24)
             {
-                throw new InvalidDataException("node id outside vector page");
+                throw new InvalidDataException("invalid node id or level in vector page");
             }
 
             nodes.Add(new PersistedNode(id, level, isDeleted, vector, [], []));
@@ -695,46 +707,15 @@ internal static class Checkpoint
 
     private static List<(int Id, int[][] Neighbors, int[][] Backbone)> ReadGraphPage(ByteReader reader)
     {
-        int count = reader.ReadInt32();
-        if (count < 0 || count > 50_000_000)
-        {
-            throw new InvalidDataException("invalid graph node count");
-        }
+        int count = reader.ReadCount(12, 50_000_000, "graph node");
 
         var result = new List<(int, int[][], int[][])>(count);
         for (int i = 0; i < count; i++)
         {
             int id = reader.ReadInt32();
-            int[][] neighbors = ReadLayers(reader);
-            int[][] backbone = ReadLayers(reader);
+            int[][] neighbors = PersistedNode.ReadLayers(reader);
+            int[][] backbone = PersistedNode.ReadLayers(reader);
             result.Add((id, neighbors, backbone));
-        }
-
-        return result;
-    }
-
-    private static int[][] ReadLayers(ByteReader reader)
-    {
-        int layers = reader.ReadInt32();
-        if (layers < 0 || layers > 25)
-        {
-            throw new InvalidDataException("invalid layer count");
-        }
-
-        var result = new int[layers][];
-        for (int i = 0; i < layers; i++)
-        {
-            int size = reader.ReadInt32();
-            if (size < 0 || size > 1_000_000)
-            {
-                throw new InvalidDataException("invalid adjacency length");
-            }
-
-            result[i] = new int[size];
-            for (int j = 0; j < size; j++)
-            {
-                result[i][j] = reader.ReadInt32();
-            }
         }
 
         return result;
@@ -742,11 +723,7 @@ internal static class Checkpoint
 
     private static PersistedRecord[] ReadPayloadPage(ByteReader reader)
     {
-        int count = reader.ReadInt32();
-        if (count < 0 || count > 50_000_000)
-        {
-            throw new InvalidDataException("invalid record count");
-        }
+        int count = reader.ReadCount(12, 50_000_000, "payload record");
 
         var records = new PersistedRecord[count];
         for (int i = 0; i < count; i++)
@@ -755,6 +732,36 @@ internal static class Checkpoint
         }
 
         return records;
+    }
+
+    private static void ValidateTextPage(ByteReader reader)
+    {
+        int documents = reader.ReadCount(12, int.MaxValue, "text document");
+        var ids = new HashSet<int>();
+        for (int i = 0; i < documents; i++)
+        {
+            int id = reader.ReadInt32();
+            int tokenCount = reader.ReadInt32();
+            int termCount = reader.ReadCount(8, int.MaxValue, "text term");
+            var terms = new HashSet<string>(StringComparer.Ordinal);
+            long total = 0;
+            for (int j = 0; j < termCount; j++)
+            {
+                string term = reader.ReadString();
+                int frequency = reader.ReadInt32();
+                if (term.Length == 0 || frequency <= 0 || !terms.Add(term))
+                {
+                    throw new InvalidDataException("invalid term in text page");
+                }
+
+                total += frequency;
+            }
+
+            if (id < 0 || !ids.Add(id) || total != tokenCount)
+            {
+                throw new InvalidDataException("invalid document in text page");
+            }
+        }
     }
 
     private static long Align(long value) => (value + Alignment - 1) & ~(Alignment - 1L);

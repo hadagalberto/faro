@@ -2,28 +2,11 @@ using System.Buffers.Binary;
 
 namespace Faro.Persistence;
 
-/// <summary>One decoded WAL record and the file offset of its frame. The payload is parsed by <see cref="FaroDb"/> replay.</summary>
-internal readonly record struct WalRecord(byte Type, ReadOnlyMemory<byte> Payload, long Offset);
+/// <summary>One decoded WAL record. The payload is parsed by <see cref="FaroDb"/> replay.</summary>
+internal readonly record struct WalRecord(byte Type, ReadOnlyMemory<byte> Payload);
 
-/// <summary>Result of scanning a write-ahead log.</summary>
-internal sealed class WalReplay
-{
-    internal WalReplay(List<WalRecord> records, long validLength, bool resetRequired)
-    {
-        Records = records;
-        ValidLength = validLength;
-        ResetRequired = resetRequired;
-    }
-
-    /// <summary>Well-formed records, in log order, that belong on top of the checkpoint.</summary>
-    internal List<WalRecord> Records { get; }
-
-    /// <summary>End of the last record that may be kept; new frames are appended here.</summary>
-    internal long ValidLength { get; set; }
-
-    /// <summary>The log must be replaced by an empty one before any append (stale, damaged or missing header).</summary>
-    internal bool ResetRequired { get; }
-}
+/// <summary>The end of the recoverable prefix and whether a fresh header is required.</summary>
+internal readonly record struct WalReplay(long ValidLength, bool ResetRequired);
 
 /// <summary>
 /// Append-only write-ahead log with a CRC32C per record (Castagnoli) and a checkpoint generation
@@ -70,7 +53,8 @@ internal sealed class WalFile : IDisposable
     /// <param name="durability">Flush policy.</param>
     /// <param name="replay">The scan result; appends start at <see cref="WalReplay.ValidLength"/>.</param>
     /// <param name="generation">Checkpoint generation written into a fresh header.</param>
-    internal WalFile(string path, Durability durability, WalReplay replay, ulong generation)
+    /// <param name="truncateTornTail">Whether to remove a discarded tail immediately.</param>
+    internal WalFile(string path, Durability durability, WalReplay replay, ulong generation, bool truncateTornTail)
     {
         _path = path;
         _durability = durability;
@@ -90,6 +74,12 @@ internal sealed class WalFile : IDisposable
             // Never append after bytes recovery decided not to keep: a frame written behind a torn
             // tail would be unreachable, and the next open would read the tail as mid-log damage.
             _stream.Seek(replay.ValidLength, SeekOrigin.Begin);
+            if (truncateTornTail && _stream.Length > replay.ValidLength)
+            {
+                _stream.SetLength(replay.ValidLength);
+                _stream.Flush(flushToDisk: true);
+            }
+
             _discardTailOnFirstAppend = _stream.Length > replay.ValidLength;
         }
     }
@@ -235,33 +225,36 @@ internal sealed class WalFile : IDisposable
     /// </summary>
     internal static WalReplay Scan(
         string path,
-        bool truncateTornTail,
         CheckpointRecovery recovery,
         CorruptionReport report,
-        ulong checkpointGeneration)
+        ulong checkpointGeneration,
+        Action<WalRecord> apply)
     {
         if (!File.Exists(path) || new FileInfo(path).Length == 0)
         {
-            return new WalReplay([], 0, resetRequired: true);
+            return new WalReplay(0, ResetRequired: true);
         }
 
-        byte[] bytes = File.ReadAllBytes(path);
-        int headerSize = ReadHeader(bytes, out ulong generation);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        long fileLength = stream.Length;
+        Span<byte> header = stackalloc byte[(int)Math.Min(HeaderSize, fileLength)];
+        stream.ReadExactly(header);
+        int headerSize = ReadHeader(header, out ulong generation);
         if (headerSize == 0)
         {
             // Shorter than any header: a crash while the header itself was being written (new
             // database or log reset). No frame can have been committed to this file.
-            report.Add(0, -1, 0, bytes.Length,
-                $"WAL '{path}' ends inside its header ({bytes.Length} bytes); started a fresh log",
+            report.Add(0, -1, 0, fileLength,
+                $"WAL '{path}' ends inside its header ({fileLength} bytes); started a fresh log",
                 RecoveryIssueKind.TornTail);
-            return new WalReplay([], 0, resetRequired: true);
+            return new WalReplay(0, ResetRequired: true);
         }
 
         if (headerSize < 0)
         {
             // A bad header is not a torn record: it is damage to the log itself. Never wipe it
             // silently. Strict mode refuses to open; salvage preserves a copy and reports it.
-            report.Add(0, -1, 0, bytes.Length, $"WAL header is invalid or unsupported (file '{path}')");
+            report.Add(0, -1, 0, fileLength, $"WAL header is invalid or unsupported (file '{path}')");
             if (recovery == CheckpointRecovery.Fail)
             {
                 throw new FaroCorruptionException(
@@ -269,8 +262,8 @@ internal sealed class WalFile : IDisposable
                     "open with CheckpointRecovery.Salvage to preserve a copy and skip it");
             }
 
-            PreserveCopy(path, bytes);
-            return new WalReplay([], 0, resetRequired: true);
+            PreserveCopy(path);
+            return new WalReplay(0, ResetRequired: true);
         }
 
         if (generation < checkpointGeneration)
@@ -278,18 +271,18 @@ internal sealed class WalFile : IDisposable
             // Improvement item 4: a crash after the checkpoint rename but before the log reset.
             // Every record in this log is already part of the newer checkpoint, and replaying it
             // again is wrong for non-idempotent records (collection drop and re-create).
-            report.Add(0, -1, 0, bytes.Length,
+            report.Add(0, -1, 0, fileLength,
                 $"WAL generation {generation} predates checkpoint generation {checkpointGeneration}; " +
                 "its records are already in the checkpoint, so the log was ignored and reset",
                 RecoveryIssueKind.StaleLog);
-            return new WalReplay([], 0, resetRequired: true);
+            return new WalReplay(0, ResetRequired: true);
         }
 
         if (generation > checkpointGeneration)
         {
             // The log belongs to a checkpoint this file is not (an older checkpoint restored over a
             // newer one, or a lost rename). Its records would be applied to the wrong base state.
-            report.Add(0, -1, 0, bytes.Length,
+            report.Add(0, -1, 0, fileLength,
                 $"WAL generation {generation} is newer than checkpoint generation {checkpointGeneration}: " +
                 "the checkpoint the log was written against is missing");
             if (recovery == CheckpointRecovery.Fail)
@@ -299,71 +292,79 @@ internal sealed class WalFile : IDisposable
                     "open with CheckpointRecovery.Salvage to preserve a copy and start a new log");
             }
 
-            PreserveCopy(path, bytes);
-            return new WalReplay([], 0, resetRequired: true);
+            PreserveCopy(path);
+            return new WalReplay(0, ResetRequired: true);
         }
 
-        var records = new List<WalRecord>();
-        int offset = headerSize;
-        while (offset < bytes.Length && TryReadFrame(bytes, offset, out byte type, out int length))
+        long offset = headerSize;
+        Span<byte> frame = stackalloc byte[FrameHeaderSize];
+        while (fileLength - offset >= FrameHeaderSize)
         {
-            records.Add(new WalRecord(type, bytes.AsMemory(offset + FrameHeaderSize, length).ToArray(), offset));
-            offset += FrameHeaderSize + length;
-        }
-
-        if (offset == bytes.Length)
-        {
-            return new WalReplay(records, offset, resetRequired: false);
-        }
-
-        long next = FindNextValidFrame(bytes, offset + 1);
-        if (next >= 0)
-        {
-            // Improvement item 3: a valid frame after a damaged one means committed records sit
-            // behind the damage. Truncating here would silently discard them.
-            report.Add(0, -1, offset, bytes.Length - offset,
-                $"WAL '{path}' is damaged at offset {offset} but a valid record follows at offset {next}; " +
-                $"{bytes.Length - offset} bytes of later records cannot be replayed");
-            if (recovery == CheckpointRecovery.Fail)
+            stream.Position = offset;
+            stream.ReadExactly(frame);
+            int length = FrameLength(frame, fileLength - offset);
+            if (length == 0)
             {
-                throw new FaroCorruptionException(
-                    $"WAL '{path}' is damaged at offset {offset} with valid records after it (offset {next}); " +
-                    "the file was left untouched. Open with CheckpointRecovery.Salvage to keep the records " +
-                    "before the damage and preserve a copy of the log");
+                break;
             }
 
-            PreserveCopy(path, bytes);
-        }
-        else
-        {
-            report.Add(0, -1, offset, bytes.Length - offset,
-                $"WAL '{path}' ends with an incomplete record at offset {offset}; dropped {bytes.Length - offset} bytes",
-                RecoveryIssueKind.TornTail);
+            var payload = new byte[length];
+            stream.ReadExactly(payload);
+            uint checksum = BinaryPrimitives.ReadUInt32LittleEndian(frame[4..]);
+            if (Crc32C.Compute(frame[8..], payload) != checksum)
+            {
+                break;
+            }
+
+            try
+            {
+                apply(new WalRecord(frame[8], payload));
+            }
+            catch (InvalidDataException error)
+            {
+                string reason = $"WAL record type {frame[8]} at offset {offset} cannot be applied: {error.Message}";
+                report.Add(0, -1, offset, length + (long)FrameHeaderSize, reason);
+                if (recovery == CheckpointRecovery.Fail)
+                {
+                    throw new FaroCorruptionException(reason + ". The file was left untouched", error);
+                }
+
+                PreserveCopy(path);
+                return new WalReplay(offset, ResetRequired: false);
+            }
+
+            offset += FrameHeaderSize + (long)length;
         }
 
-        if (truncateTornTail)
+        if (offset != fileLength)
         {
-            Truncate(path, offset);
+            long? next = FindNextValidFrame(stream, offset + 1);
+            if (next != -1)
+            {
+                string detail = next.HasValue ? $"a valid record follows at offset {next}"
+                    : "the checksum scan budget was exhausted";
+                string reason = $"WAL '{path}' is damaged at offset {offset} and {detail}";
+                report.Add(0, -1, offset, fileLength - offset, reason);
+                if (recovery == CheckpointRecovery.Fail)
+                {
+                    throw new FaroCorruptionException(reason + ". The file was left untouched");
+                }
+
+                PreserveCopy(path);
+            }
+            else
+            {
+                report.Add(0, -1, offset, fileLength - offset,
+                    $"WAL '{path}' ends with an incomplete record at offset {offset}; dropped {fileLength - offset} bytes",
+                    RecoveryIssueKind.TornTail);
+            }
         }
 
-        return new WalReplay(records, offset, resetRequired: false);
-    }
-
-    /// <summary>
-    /// Salvage path for a CRC-valid record that replay cannot apply: preserve the damaged log and
-    /// cut it at that record so later appends are not hidden behind it.
-    /// </summary>
-    internal static void DiscardFrom(string path, long offset, bool truncate)
-    {
-        PreserveCopy(path, File.ReadAllBytes(path));
-        if (truncate)
-        {
-            Truncate(path, offset);
-        }
+        return new WalReplay(offset, ResetRequired: false);
     }
 
     /// <summary>Returns the header size (16 for version 1, 32 for version 2), 0 when the file is shorter than a header, or -1 when it is invalid.</summary>
-    private static int ReadHeader(byte[] bytes, out ulong generation)
+    private static int ReadHeader(ReadOnlySpan<byte> bytes, out ulong generation)
     {
         generation = 0;
         if (bytes.Length < HeaderSizeV1)
@@ -371,16 +372,16 @@ internal sealed class WalFile : IDisposable
             return 0;
         }
 
-        if (!bytes.AsSpan(0, Magic.Length).SequenceEqual(Magic))
+        if (!bytes[..Magic.Length].SequenceEqual(Magic))
         {
             return -1;
         }
 
-        uint version = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(8, 4));
+        uint version = BinaryPrimitives.ReadUInt32LittleEndian(bytes[8..]);
         if (version == 1)
         {
             // Version 1 (16 bytes) predates checkpoint generations; it is generation 0.
-            return BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(12, 4)) == Crc32C.Compute(bytes.AsSpan(0, 12))
+            return BinaryPrimitives.ReadUInt32LittleEndian(bytes[12..]) == Crc32C.Compute(bytes[..12])
                 ? HeaderSizeV1
                 : -1;
         }
@@ -395,100 +396,80 @@ internal sealed class WalFile : IDisposable
             return 0;
         }
 
-        if (BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(24, 4)) != Crc32C.Compute(bytes.AsSpan(0, 24)))
+        if (BinaryPrimitives.ReadUInt32LittleEndian(bytes[24..]) != Crc32C.Compute(bytes[..24]))
         {
             return -1;
         }
 
-        generation = BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(16, 8));
+        generation = BinaryPrimitives.ReadUInt64LittleEndian(bytes[16..]);
         return HeaderSize;
     }
 
-    /// <summary>Validates the frame at <paramref name="offset"/>: length in range and CRC matching.</summary>
-    private static bool TryReadFrame(byte[] bytes, int offset, out byte type, out int length)
+    private static int FrameLength(ReadOnlySpan<byte> header, long remaining)
     {
-        type = 0;
-        length = 0;
-        if (bytes.Length - offset < FrameHeaderSize)
-        {
-            return false;
-        }
-
-        int declared = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4));
-        if (declared <= 0 || declared > MaxRecordBytes || declared > bytes.Length - offset - FrameHeaderSize)
-        {
-            return false;
-        }
-
-        uint checksum = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(offset + 4, 4));
-        type = bytes[offset + 8];
-        if (Crc32C.Compute(bytes.AsSpan(offset + 8, 1), bytes.AsSpan(offset + FrameHeaderSize, declared)) != checksum)
-        {
-            return false;
-        }
-
-        length = declared;
-        return true;
+        int length = BinaryPrimitives.ReadInt32LittleEndian(header);
+        return length > 0 && length <= MaxRecordBytes && length <= remaining - FrameHeaderSize ? length : 0;
     }
 
     /// <summary>
-    /// Looks for any CRC-valid frame starting at or after <paramref name="from"/>. The damaged
-    /// frame's own length cannot be trusted, so every byte offset is a candidate. A candidate is
-    /// checked cheaply first (known record type, length that fits, and either the end of the file
-    /// or another plausible frame header right after it) before its CRC is computed, which keeps
-    /// the scan near-linear even when the damage sits in front of a very long tail.
+    /// Returns the next checksummed frame, -1 when none is found, or null when the checksum work
+    /// limit prevents classifying the tail safely. A frame can precede another damaged frame.
     /// </summary>
-    internal static long FindNextValidFrame(byte[] bytes, int from)
+    private static long? FindNextValidFrame(FileStream stream, long from)
     {
-        for (int candidate = from; candidate <= bytes.Length - FrameHeaderSize - 1; candidate++)
+        const int BlockSize = 64 * 1024;
+        long fileLength = stream.Length;
+        long remaining = fileLength - from;
+        long budget = Math.Max(BlockSize, Math.Min(remaining, long.MaxValue / 8) * 8);
+        var block = new byte[BlockSize + FrameHeaderSize - 1];
+        var checksumBuffer = new byte[BlockSize];
+        for (long start = from; start <= fileLength - FrameHeaderSize; start += BlockSize)
         {
-            if (!PlausibleFrameHeader(bytes, candidate, out int length))
+            int bytes = (int)Math.Min(block.Length, fileLength - start);
+            stream.Position = start;
+            stream.ReadExactly(block.AsSpan(0, bytes));
+            int candidates = bytes - FrameHeaderSize + 1;
+            for (int i = 0; i < candidates; i++)
             {
-                continue;
-            }
+                ReadOnlySpan<byte> header = block.AsSpan(i, FrameHeaderSize);
+                if (header[8] is < 1 or > 4)
+                {
+                    continue;
+                }
 
-            int end = candidate + FrameHeaderSize + length;
-            if (end != bytes.Length && !PlausibleFrameHeader(bytes, end, out _))
-            {
-                continue;
-            }
+                long offset = start + i;
+                int length = FrameLength(header, fileLength - offset);
+                if (length == 0)
+                {
+                    continue;
+                }
 
-            if (TryReadFrame(bytes, candidate, out _, out _))
-            {
-                return candidate;
+                budget -= length;
+                if (budget < 0)
+                {
+                    return null;
+                }
+
+                uint crc = Crc32C.Update(Crc32C.Initial, header[8..]);
+                stream.Position = offset + FrameHeaderSize;
+                for (int left = length; left > 0;)
+                {
+                    int size = Math.Min(left, checksumBuffer.Length);
+                    Span<byte> chunk = checksumBuffer.AsSpan(0, size);
+                    stream.ReadExactly(chunk);
+                    crc = Crc32C.Update(crc, chunk);
+                    left -= size;
+                }
+
+                if (~crc == BinaryPrimitives.ReadUInt32LittleEndian(header[4..]))
+                {
+                    return offset;
+                }
             }
         }
 
         return -1;
     }
 
-    private static bool PlausibleFrameHeader(byte[] bytes, int offset, out int length)
-    {
-        length = 0;
-        if (bytes.Length - offset < FrameHeaderSize)
-        {
-            return false;
-        }
-
-        byte type = bytes[offset + 8];
-        if (type is < 1 or > 4)
-        {
-            return false;
-        }
-
-        length = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4));
-        return length > 0 && length <= MaxRecordBytes && length <= bytes.Length - offset - FrameHeaderSize;
-    }
-
-    private static void PreserveCopy(string path, byte[] bytes) => File.WriteAllBytes(path + ".corrupt", bytes);
-
-    private static void Truncate(string path, long length)
-    {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read);
-        if (stream.Length != length)
-        {
-            stream.SetLength(length);
-            stream.Flush(flushToDisk: true);
-        }
-    }
+    private static void PreserveCopy(string path) => File.Copy(path, path + ".corrupt", overwrite: true);
 }

@@ -24,13 +24,13 @@ public abstract class Fusion
     /// <param name="vectorWeight">Weight of the normalized vector score.</param>
     /// <param name="textWeight">Weight of the normalized BM25 score.</param>
     /// <returns>The fusion strategy.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">A weight is negative or their sum is zero.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">A weight is not finite, is negative, or both weights are zero.</exception>
     public static Fusion Weighted(double vectorWeight = 0.5, double textWeight = 0.5)
     {
-        if (double.IsNaN(vectorWeight) || double.IsNaN(textWeight)
+        if (!double.IsFinite(vectorWeight) || !double.IsFinite(textWeight)
             || vectorWeight < 0 || textWeight < 0 || vectorWeight + textWeight == 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(vectorWeight), "weights must be non-negative and not both zero");
+            throw new ArgumentOutOfRangeException(nameof(vectorWeight), "weights must be finite, non-negative and not both zero");
         }
 
         return new WeightedFusion(vectorWeight, textWeight);
@@ -55,7 +55,7 @@ public abstract class Fusion
             {
                 SearchResult hit = vectorHits[i];
                 Entry entry = GetOrAdd(merged, hit.Id);
-                entry.Score += 1.0 / (k + i + 1);
+                entry.Score += 1.0 / ((double)k + i + 1);
                 if (entry.VectorRank == 0)
                 {
                     entry.VectorRank = i + 1;
@@ -67,7 +67,7 @@ public abstract class Fusion
             {
                 (int docId, double score) = textHits[i];
                 Entry entry = GetOrAdd(merged, docId);
-                entry.Score += 1.0 / (k + i + 1);
+                entry.Score += 1.0 / ((double)k + i + 1);
                 if (entry.TextRank == 0)
                 {
                     entry.TextRank = i + 1;

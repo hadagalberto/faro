@@ -187,8 +187,10 @@ public sealed class ScalarQuantizer : Quantizer
 
         for (int i = 0; i < Dimensions; i++)
         {
-            float scaled = vector[i] / _scales[i];
-            float rounded = MathF.Round(scaled, MidpointRounding.AwayFromZero);
+            float scale = _scales[i];
+            float rounded = float.IsNormal(scale)
+                ? MathF.Round(vector[i] / scale, MidpointRounding.AwayFromZero)
+                : (float)Math.Round(vector[i] / ExactScale(i), MidpointRounding.AwayFromZero);
             if (rounded > 127f)
             {
                 rounded = 127f;
@@ -216,13 +218,11 @@ public sealed class ScalarQuantizer : Quantizer
 
         var ca = MemoryMarshal.Cast<byte, sbyte>(a);
         var cb = MemoryMarshal.Cast<byte, sbyte>(b);
-        int dot = Int8Kernels.Dot(ca, cb);
-
         return Metric switch
         {
-            Faro.Distance.DotProduct => dot,
-            Faro.Distance.Euclidean => Int8Kernels.SquaredDistance(ca, cb),
-            Faro.Distance.Cosine => CosineFromCodes(ca, cb, dot),
+            Faro.Distance.DotProduct => Accumulate(ca, cb, squared: false),
+            Faro.Distance.Euclidean => Accumulate(ca, cb, squared: true),
+            Faro.Distance.Cosine => CosineFromCodes(ca, cb),
             _ => throw new InvalidOperationException($"Scalar quantizer cannot score metric '{Metric}'."),
         };
     }
@@ -235,20 +235,41 @@ public sealed class ScalarQuantizer : Quantizer
 
         for (int i = 0; i < Dimensions; i++)
         {
-            destination[i] = unchecked((sbyte)code[i]) * _scales[i];
+            sbyte value = unchecked((sbyte)code[i]);
+            float scale = _scales[i];
+            destination[i] = float.IsNormal(scale) ? value * scale : (float)(value * ExactScale(i));
         }
     }
 
-    private static float CosineFromCodes(ReadOnlySpan<sbyte> a, ReadOnlySpan<sbyte> b, int dot)
+    private double ExactScale(int dimension) => Math.Max(Math.Abs(_min[dimension]), Math.Abs(_max[dimension])) / 127.0;
+
+    private static long Accumulate(ReadOnlySpan<sbyte> a, ReadOnlySpan<sbyte> b, bool squared)
     {
-        float normA = MathF.Sqrt(Int8Kernels.Dot(a, a));
-        float normB = MathF.Sqrt(Int8Kernels.Dot(b, b));
+        // Arbitrary code bytes can differ by 255. Each SIMD chunk fits a signed int; the total
+        // for any supported code length fits a signed long.
+        const int SafeChunk = int.MaxValue / (255 * 255);
+        long sum = 0;
+        while (!a.IsEmpty)
+        {
+            int size = Math.Min(SafeChunk, a.Length);
+            sum += squared ? Int8Kernels.SquaredDistance(a[..size], b[..size]) : Int8Kernels.Dot(a[..size], b[..size]);
+            a = a[size..];
+            b = b[size..];
+        }
+
+        return sum;
+    }
+
+    private static float CosineFromCodes(ReadOnlySpan<sbyte> a, ReadOnlySpan<sbyte> b)
+    {
+        float normA = MathF.Sqrt(Accumulate(a, a, squared: false));
+        float normB = MathF.Sqrt(Accumulate(b, b, squared: false));
         if (normA == 0f || normB == 0f)
         {
             return 1f;
         }
 
-        float cos = dot / (normA * normB);
+        float cos = Accumulate(a, b, squared: false) / (normA * normB);
         if (cos > 1f)
         {
             cos = 1f;

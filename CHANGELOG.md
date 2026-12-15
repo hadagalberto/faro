@@ -46,6 +46,10 @@ Improvement round of 2026-12; the item-by-item status is in [docs/IMPROVEMENTS-2
 - README samples use the string-keyed collection overload and are compiled by a Roslyn regression test. See `docs/REVIEW-FIXES.md`.
 - Audit follow-up: corruption-fuzz truncations now genuinely truncate (the earlier `Array.Resize` mutation was a no-op), a sparse > 2 GiB checkpoint regression proves long-offset opens, and an oversized forged page table is reported as invalid instead of overflowing checked arithmetic.
 
+### Security
+
+- `Faro.VectorData` depends on `Microsoft.Extensions.VectorData.Abstractions` 11.1.0 (was 11.0.0). On `net8.0` the old version brought in `System.Text.Json` 10.0.15, which has two high-severity advisories (GHSA-jhxf-6qff-p2jg, GHSA-mr7c-36pq-2g89); 11.1.0 brings in the patched 10.0.16. With NuGet audit warnings treated as errors, the old version also broke every restore, including the nightly job.
+
 ## [0.7.0] — Milestone 7
 
 ### Added

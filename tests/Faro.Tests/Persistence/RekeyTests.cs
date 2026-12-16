@@ -169,6 +169,92 @@ public class RekeyTests : PersistenceTestBase
         Assert.False(db.IsEncrypted);
     }
 
+    [Fact]
+    public void EncryptMappedHammingAndQuantizedCollections_KeepsTheirVectors()
+    {
+        // Packed sign bits and int8-quantized collections also leave the memory map when the
+        // database becomes encrypted, and both reopen from the encrypted checkpoint.
+        string path = DbPath();
+        var hammingOptions = new CollectionOptions<Doc>
+        {
+            Dimensions = 64,
+            Distance = Distance.Hamming,
+            Index = new HnswOptions { M = 8, EfConstruction = 64, EfSearch = 32, Seed = 7 },
+            Serializer = TestFixtures.Serializer(),
+            Schema = TestFixtures.Schema(),
+        };
+        var quantizedOptions = new CollectionOptions<Doc>
+        {
+            Dimensions = 16,
+            Distance = Distance.DotProduct,
+            Index = new HnswOptions { M = 8, EfConstruction = 64, EfSearch = 32, Seed = 11 },
+            Quantization = global::Faro.Quantization.Int8(rescore: 4),
+            Serializer = TestFixtures.Serializer(),
+            Schema = TestFixtures.Schema(),
+        };
+
+        using (var db = FaroDb.Open(path))
+        {
+            FaroDbCollection<Doc> binary = db.GetOrCreateCollection("binary", hammingOptions);
+            FaroDbCollection<Doc> quantized = db.GetOrCreateCollection("quantized", quantizedOptions);
+            for (int i = 0; i < 12; i++)
+            {
+                binary.Upsert(i, Signs(i), MakeDoc(i));
+                quantized.Upsert(i, OneHot(i), MakeDoc(i));
+            }
+
+            db.Checkpoint();
+        }
+
+        using (var db = FaroDb.Open(path))
+        {
+            FaroDbCollection<Doc> binary = db.GetOrCreateCollection("binary", hammingOptions);
+            FaroDbCollection<Doc> quantized = db.GetOrCreateCollection("quantized", quantizedOptions);
+            Assert.True(binary.Index.UsesMappedVectors);
+            Assert.True(quantized.Index.UsesMappedVectors);
+
+            using FaroEncryption key = FaroEncryption.FromKey(KeyA);
+            db.Rekey(key);
+            Assert.False(binary.Index.UsesMappedVectors);
+            Assert.False(quantized.Index.UsesMappedVectors);
+            AssertHammingAndQuantized(binary, quantized);
+        }
+
+        using (FaroDb reopened = Open(path, KeyA))
+        {
+            AssertHammingAndQuantized(
+                reopened.GetOrCreateCollection("binary", hammingOptions),
+                reopened.GetOrCreateCollection("quantized", quantizedOptions));
+        }
+
+        static void AssertHammingAndQuantized(FaroDbCollection<Doc> binary, FaroDbCollection<Doc> quantized)
+        {
+            Assert.Equal(12, binary.Count);
+            Assert.Equal(12, quantized.Count);
+            var unpacked = new float[64];
+            Assert.True(binary.Index.TryGetVector(3, unpacked));
+            Assert.Equal(Signs(3), unpacked);
+            Assert.Equal(3, binary.Search(Signs(3), 1)[0].Key);
+            Assert.Equal(4, quantized.Search(OneHot(4), 1)[0].Key);
+        }
+    }
+
+    private static float[] Signs(int seed, int dimensions = 64)
+    {
+        // Same deterministic sign pattern as FaroDbTests.
+        var vector = new float[dimensions];
+        for (int i = 0; i < dimensions; i++)
+        {
+            uint hash = unchecked((uint)seed * 2654435761u) ^ unchecked((uint)i * 2246822519u);
+            hash ^= hash >> 13;
+            hash *= 1274126177u;
+            hash ^= hash >> 16;
+            vector[i] = (hash & 1) == 0 ? 1f : -1f;
+        }
+
+        return vector;
+    }
+
     /// <summary>A checkpointed collection with the sentinels, plus records only in the log.</summary>
     private static FaroDbCollection<string, Doc> Populate(FaroDb db)
     {

@@ -18,12 +18,17 @@ using Faro.Payload;
 //                                                   crash inside Purge at <stage>: 0 after the
 //                                                   rename, 1 after overwriting the replaced
 //                                                   checkpoint, 2 after overwriting the WAL
+//   <db path> <durability> <stage> rekey-crash      checkpoint plaintext records (the sentinel in the
+//                                                   checkpoint and the WAL), then crash inside
+//                                                   Rekey to the worker key at <stage>: 0 after the
+//                                                   rename, 1 after overwriting the replaced
+//                                                   checkpoint, 2 after overwriting the WAL
 //
 // An optional fifth argument "encrypted" opens the database with encryption at rest, using the
-// synthetic test key byte i = 0x5A ^ i (EncryptedWalTests reopens with the same key).
+// synthetic test key byte i = 0x5A ^ i (EncryptedWalTests and RekeyCrashTests reopen with it).
 if (args.Length < 3)
 {
-    throw new ArgumentException("expected: <db path> <durability> <record count> [batch|single|checkpoint-crash|upsert-forever|hold-open|purge-crash] [encrypted]");
+    throw new ArgumentException("expected: <db path> <durability> <record count> [batch|single|checkpoint-crash|upsert-forever|hold-open|purge-crash|rekey-crash] [encrypted]");
 }
 
 string path = args[0];
@@ -31,7 +36,7 @@ var durability = (Durability)int.Parse(args[1]);
 int count = int.Parse(args[2]);
 string mode = args.Length > 3 ? args[3] : "batch";
 using FaroEncryption? encryption = args.Length > 4 && args[4] == "encrypted"
-    ? FaroEncryption.FromKey(Enumerable.Range(0, 32).Select(i => (byte)(0x5A ^ i)).ToArray())
+    ? FaroEncryption.FromKey(WorkerOptions.KeyBytes())
     : null;
 
 using var db = FaroDb.Open(path, new FaroOptions { Durability = durability, Encryption = encryption });
@@ -121,6 +126,38 @@ switch (mode)
         throw new InvalidOperationException("the purge hook did not fire");
     }
 
+    case "rekey-crash":
+    {
+        // Encryption at rest (docs/design/encryption-at-rest.md, "Key change"): a plaintext
+        // database is rekeyed to the worker key and the process dies part-way.
+        FaroDbCollection<string, WorkerDoc> docs = db.GetOrCreateCollection<string, WorkerDoc>("docs", WorkerOptions.Create());
+        for (int i = 0; i < 8; i++)
+        {
+            docs.Upsert($"live-{i}", WorkerOptions.Vector(i), WorkerOptions.Doc(i));
+        }
+
+        docs.Upsert(WorkerOptions.SentinelKey, WorkerOptions.SentinelVector(), WorkerOptions.SentinelDoc());
+        db.Checkpoint();
+        docs.Upsert("wal-only", WorkerOptions.Vector(9), WorkerOptions.SentinelDoc());
+        db.Flush();
+        switch (count)
+        {
+            case 0:
+                FaroDb.TestHooks.AfterCheckpointRename = () => Environment.FailFast("faro-crash-rekey-stage-0");
+                break;
+            case 1:
+                FaroDb.TestHooks.AfterReplacedCheckpointOverwrite = _ => Environment.FailFast("faro-crash-rekey-stage-1");
+                break;
+            default:
+                FaroDb.TestHooks.AfterWalOverwrite = _ => Environment.FailFast("faro-crash-rekey-stage-2");
+                break;
+        }
+
+        // Never disposed: the process dies inside Rekey.
+        db.Rekey(FaroEncryption.FromKey(WorkerOptions.KeyBytes()));
+        throw new InvalidOperationException("the rekey hook did not fire");
+    }
+
     case "hold-open":
     {
         // Improvement item 12c: a second process must not be able to open the same database.
@@ -164,6 +201,9 @@ internal static class WorkerOptions
     internal static WorkerDoc Doc(int i) => new() { Tenant = "acme", Year = 2020 + i, Text = "gato" };
 
     internal const string SentinelKey = "worker-key-sentinel-9e4d";
+
+    /// <summary>A synthetic test key (byte i = 0x5A ^ i), never real key material.</summary>
+    internal static byte[] KeyBytes() => Enumerable.Range(0, 32).Select(i => (byte)(0x5A ^ i)).ToArray();
 
     internal const string SentinelTenant = "worker-tenant-sentinel-0b6f";
 

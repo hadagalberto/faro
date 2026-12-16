@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
   schedule:
@@ -10,6 +9,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
 
 jobs:
   build-test:
@@ -23,15 +25,20 @@ jobs:
         # path and the little-endian file I/O on a second architecture.
         os: [ubuntu-latest, windows-latest, macos-latest, ubuntu-24.04-arm]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # SourceLink needs the full history for deterministic source paths.
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: |
             8.0.x
             10.0.x
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.Build.props', 'global.json') }}
 
       - name: Restore
         run: dotnet restore Faro.sln
@@ -44,21 +51,20 @@ jobs:
         env:
           CI: true
 
-      # Wall-clock timing tests (trait Category=Perf) are too noisy for shared runners on every
-      # push; the nightly job runs them. Deterministic cost tests still run here.
+      # Timing assertions require FARO_TIMING_TESTS=1 and run only in the nightly job.
       - name: Test (net8.0 + net10.0)
-        run: dotnet test Faro.sln -c Release --no-build -- --filter-not-trait "Category=Perf"
+        run: dotnet test Faro.sln -c Release --no-build --max-parallel-test-modules 2
 
   pack:
     name: Pack + package validation
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: |
             8.0.x
@@ -82,7 +88,34 @@ jobs:
             echo "$nupkg: ok"
           done
 
-      - uses: actions/upload-artifact@v4
+      - name: Smoke test the documented local package install
+        run: |
+          set -euo pipefail
+          feed="$PWD/artifacts"
+          core=("$feed"/Faro.[0-9]*.nupkg)
+          version="${core[0]##*/Faro.}"
+          version="${version%.nupkg}"
+          mkdir "$feed/consumer"
+          cd "$feed/consumer"
+          export DirectoryBuildPropsPath="$PWD/Consumer.props"
+          printf '%s\n' '<Project><PropertyGroup><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>' > Consumer.props
+          dotnet new console --framework net10.0 --no-restore
+          dotnet new nugetconfig
+          printf '%s\n' '<configuration><packageSources><clear/></packageSources></configuration>' > nuget.config
+          dotnet nuget add source "$feed" --name faro-local --configfile nuget.config
+          dotnet add package Faro --version "$version"
+          dotnet add package Faro.VectorData --version "$version"
+          cat > Program.cs <<'CS'
+          using Faro;
+          using Faro.VectorData;
+          using var store = FaroVectorStore.InMemory();
+          var index = new FlatIndex(new FlatOptions { Dimensions = 2, Distance = Distance.DotProduct });
+          index.Add([1, 0]);
+          return index.Search([1, 0], 1)[0].Score == 1 ? 0 : 1;
+          CS
+          dotnet run -c Release --no-restore
+
+      - uses: actions/upload-artifact@v7
         with:
           name: packages
           path: |
@@ -95,9 +128,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 330
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: |
             8.0.x
@@ -119,7 +152,11 @@ jobs:
           --filter-class "*CheckpointCrashWindowTests"
 
       - name: Timing tests (Category=Perf)
-        run: dotnet test tests/Faro.Tests/Faro.Tests.csproj -c Release --no-build -f net10.0 -- --filter-trait "Category=Perf"
+        env:
+          FARO_TIMING_TESTS: "1"
+        run: |
+          dotnet test tests/Faro.Tests/Faro.Tests.csproj -c Release --no-build -f net10.0 -- --filter-trait "Category=Perf"
+          dotnet test tests/Faro.Tests/Faro.Tests.csproj -c Release --no-build -f net10.0 -- --filter-method "*Reopen_LoadsStoredGraphWithoutRebuilding"
 
   aot-smoke:
     name: Native AOT publish + sample smoke (${{ matrix.rid }})
@@ -136,11 +173,11 @@ jobs:
             rid: win-x64
             executable: Faro.Samples.Rag.exe
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: |
             8.0.x

@@ -57,6 +57,7 @@ public sealed class HnswIndex
     private Quantizer? _quantizer;
 
     private readonly object _stateLock = new();
+    private readonly ReaderWriterLockSlim? _persistenceGate;
     // Structural writers (Delete, Replace, Compact, Restore) repair or rewire neighbourhoods that
     // concurrent inserts would otherwise link into half-way through, stranding whole groups of
     // nodes (improvement item 1's concurrent probe). Inserts share the read side, so parallel
@@ -75,8 +76,14 @@ public sealed class HnswIndex
     /// <exception cref="ArgumentOutOfRangeException">An option is outside its valid range.</exception>
     /// <exception cref="ArgumentException"><see cref="HnswOptions.NormalizeOnAdd"/> is set for a non-cosine metric.</exception>
     public HnswIndex(HnswOptions options)
+        : this(options, null)
+    {
+    }
+
+    internal HnswIndex(HnswOptions options, ReaderWriterLockSlim? persistenceGate)
     {
         ArgumentNullException.ThrowIfNull(options);
+        _persistenceGate = persistenceGate;
 
         if (options.Dimensions <= 0)
         {
@@ -216,6 +223,7 @@ public sealed class HnswIndex
     /// <remarks>Many inserts may run concurrently; each only locks the nodes it links.</remarks>
     public int Add(ReadOnlySpan<float> vector)
     {
+        using var mapping = new MappingReadScope(_persistenceGate);
         ValidateVector(vector);
 
         float[] stored;
@@ -340,6 +348,7 @@ public sealed class HnswIndex
     /// <returns>Best-first hits in a freshly allocated array.</returns>
     public SearchResult[] Search(ReadOnlySpan<float> query, int k, int efSearch)
     {
+        using var mapping = new MappingReadScope(_persistenceGate);
         ValidateEf(efSearch);
         int capacity = EstimateResultCapacity(k);
         var results = new SearchResult[capacity];
@@ -364,6 +373,7 @@ public sealed class HnswIndex
     /// <param name="efSearch">Beam width; at least <paramref name="k"/> is used.</param>
     public int Search(ReadOnlySpan<float> query, int k, Span<SearchResult> results, int efSearch)
     {
+        using var mapping = new MappingReadScope(_persistenceGate);
         ValidateEf(efSearch);
         return SearchCore(query, k, results, efSearch);
     }
@@ -376,6 +386,7 @@ public sealed class HnswIndex
     /// <returns><see langword="true"/> when a live node was deleted; <see langword="false"/> when the id is unknown or already deleted.</returns>
     public bool Delete(int id)
     {
+        using var mapping = new MappingReadScope(_persistenceGate);
         ArgumentOutOfRangeException.ThrowIfNegative(id);
 
         _topologyLock.EnterWriteLock();
@@ -526,6 +537,7 @@ public sealed class HnswIndex
     /// </summary>
     public void Compact()
     {
+        using var mapping = new MappingReadScope(_persistenceGate);
         _topologyLock.EnterWriteLock();
         try
         {
@@ -594,6 +606,7 @@ public sealed class HnswIndex
     /// <returns><see langword="false"/> if the id is unknown.</returns>
     public bool TryGetVector(int id, Span<float> destination)
     {
+        using var mapping = new MappingReadScope(_persistenceGate);
         ArgumentOutOfRangeException.ThrowIfNegative(id);
         if (destination.Length != _dimensions)
         {
@@ -642,7 +655,8 @@ public sealed class HnswIndex
     private void ConnectNode(HnswNode node, HnswGraphView view, int entryId, int maxLevelBefore)
     {
         var scorer = new QueryScorer(this, node.Vector.Floats, (node.Bits is null ? default : node.Bits.Bits));
-        int[] buffer = FaroPool<int>.Instance.Rent(Math.Max(_efConstruction, 1));
+        int beam = Math.Min(view.Count, _efConstruction);
+        int[] buffer = FaroPool<int>.Instance.Rent(beam);
         try
         {
             int entry = entryId;
@@ -658,7 +672,7 @@ public sealed class HnswIndex
             int firstLayer = Math.Min(node.Level, maxLevelBefore);
             for (int layer = firstLayer; layer >= 0; layer--)
             {
-                int found = SearchLayer(view, scorer, entry, _efConstruction, layer, buffer);
+                int found = SearchLayer(view, scorer, entry, beam, layer, buffer);
                 int maxDegree = layer == 0 ? _m0 : _m;
                 int[] selected = SelectNeighbors(
                     node, buffer.AsSpan(0, found), layer, maxDegree, scorer, view, extend: _extendCandidates);
@@ -1175,7 +1189,7 @@ public sealed class HnswIndex
         }
 
         int limit = Math.Min(k, results.Length);
-        int beam = Math.Max(efSearch, limit);
+        int beam = Math.Min(view.Count, Math.Max(efSearch, limit));
         bool quantized = false;
         if (_quantization is not null)
         {
@@ -1334,11 +1348,13 @@ public sealed class HnswIndex
         int efSearch,
         IReadOnlyCollection<int>? seedIds)
     {
+        using var mapping = new MappingReadScope(_persistenceGate);
         ArgumentNullException.ThrowIfNull(isMatch);
         ValidateEf(efSearch);
         int capacity = EstimateResultCapacity(k);
         if (capacity == 0)
         {
+            ValidateQuery(query);
             return [];
         }
 
@@ -1365,7 +1381,7 @@ public sealed class HnswIndex
         }
 
         int limit = Math.Min(k, results.Length);
-        int beam = Math.Max(efSearch, limit);
+        int beam = Math.Min(view.Count, Math.Max(efSearch, limit));
         bool quantized = false;
         if (_quantization is not null)
         {
@@ -2226,12 +2242,15 @@ public sealed class HnswIndex
     }
 
     /// <summary>Rebinds all mapped vector slices after a checkpoint replaces the backing file.</summary>
-    internal void RebindMappedVectors(MappedVectorRegion region)
+    internal void RebindMappedVectors(MappedVectorRegion region, IReadOnlyDictionary<int, long> offsets)
     {
         HnswGraphView view = CaptureView();
         for (int id = 0; id < view.Count; id++)
         {
-            view.Nodes[id]?.Rebind(region);
+            if (offsets.TryGetValue(id, out long offset))
+            {
+                view.Nodes[id]?.Rebind(region, offset);
+            }
         }
     }
 
@@ -2299,7 +2318,7 @@ public sealed class HnswIndex
         }
     }
 
-    private void ValidateQuery(ReadOnlySpan<float> query)
+    internal void ValidateQuery(ReadOnlySpan<float> query)
     {
         if (query.Length != _dimensions)
         {
@@ -2329,6 +2348,19 @@ public sealed class HnswIndex
                 throw new ArgumentException($"vector contains a non-finite value at index {i}.", nameof(vector));
             }
         }
+    }
+
+    private readonly struct MappingReadScope : IDisposable
+    {
+        private readonly ReaderWriterLockSlim? _gate;
+
+        internal MappingReadScope(ReaderWriterLockSlim? gate)
+        {
+            _gate = gate;
+            gate?.EnterReadLock();
+        }
+
+        public void Dispose() => _gate?.ExitReadLock();
     }
 
     /// <summary>

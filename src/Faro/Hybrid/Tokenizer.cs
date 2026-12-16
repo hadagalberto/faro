@@ -48,16 +48,17 @@ public sealed class Tokenizer
         var tokens = new List<string>();
         var buffer = new StringBuilder(normalized.Length);
 
-        foreach (char character in normalized)
+        Span<char> encoded = stackalloc char[2];
+        foreach (Rune character in normalized.EnumerateRunes())
         {
-            UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(character);
-            if (char.IsLetterOrDigit(character))
+            if (Rune.IsLetterOrDigit(character))
             {
-                buffer.Append(char.ToLowerInvariant(character));
+                int length = Rune.ToLowerInvariant(character).EncodeToUtf16(encoded);
+                buffer.Append(encoded[..length]);
                 continue;
             }
 
-            if (_foldAccents && category == UnicodeCategory.NonSpacingMark)
+            if (_foldAccents && Rune.GetUnicodeCategory(character) == UnicodeCategory.NonSpacingMark)
             {
                 // Diacritic stripped after its base letter; keep the base, drop the mark.
                 continue;

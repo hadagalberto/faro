@@ -1,6 +1,3 @@
-using System.Buffers.Binary;
-using System.Text;
-
 namespace Faro.Persistence;
 
 /// <summary>Stable wire representation of a supported key type.</summary>
@@ -16,8 +13,8 @@ internal enum KeyKind : byte
 /// Binary codec for the key types supported by <see cref="FaroDb"/> collections.
 /// </summary>
 /// <remarks>
-/// Keys are encoded deterministically: little-endian fixed-width integers, RFC-4122 byte order
-/// for Guids, and length-prefixed UTF-8 for strings. The same encoding is used in payload pages and
+/// Keys are encoded deterministically: little-endian fixed-width integers, .NET Guid byte order,
+/// and length-prefixed UTF-8 for strings. The same encoding is used in payload pages and
 /// WAL records, so replay never depends on a type-specific serializer.
 /// </remarks>
 internal static class KeyCodec<TKey>

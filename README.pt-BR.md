@@ -92,7 +92,7 @@ O `EfSearch` necessário depende dos dados. Embeddings reais são agrupados e ch
 A busca pontua códigos compactos primeiro, mantém `k * rescore` candidatos e então faz rescore contra os vetores originais em precisão total antes de retornar os melhores `k`. O score retornado é sempre o de precisão total.
 
 ```csharp
-var scalar = ScalarQuantizer.Train(amostra, Dimensions, Distance.Cosine, quantile: 0.995);
+var scalar = ScalarQuantizer.Train(amostra, 768, Distance.Cosine, quantile: 0.995);
 var index = new HnswIndex(new HnswOptions
 {
     Dimensions = 768,
@@ -124,9 +124,6 @@ using Faro.Hybrid;
 using Faro.Payload;
 using System.Text.Json.Serialization;
 
-[JsonSerializable(typeof(Doc))]
-internal sealed partial class DocContext : JsonSerializerContext { }
-
 var schema = new PayloadSchema<Doc>()
     .Keyword("tenant", d => d.Tenant)
     .Numeric("year", d => d.Year)
@@ -146,6 +143,9 @@ SearchDecision decision = docs.LastDecision; // ExactCandidates ou FilteredTrave
 
 HybridResult[] hybrid = docs.HybridSearch(
     queryEmbedding, "ação", k: 10, fusion: Fusion.Rrf(60));
+
+[JsonSerializable(typeof(Doc))]
+internal sealed partial class DocContext : JsonSerializerContext { }
 ```
 
 Filtros são imutáveis e combináveis com `&`, `|` e `!`. O planejador usa a seletividade estimada dos índices de payload: filtros estreitos são pontuados exatamente sobre os candidatos; filtros amplos traversam o grafo com o predicado aplicado durante a busca e `ef` adaptativo. O tokenizador do BM25 normaliza Unicode, remove acentos ("ação" casa com "acao") e stopwords en/pt. A fusão usa RRF (Cormack et al., 2009) ou combinação ponderada.
@@ -157,15 +157,7 @@ Filtros são imutáveis e combináveis com `&`, `|` e `!`. O planejador usa a se
 ```csharp
 using Faro.VectorData;
 using Microsoft.Extensions.VectorData;
-
-public sealed class Article
-{
-    [VectorStoreKey] public string Id { get; set; } = "";
-    [VectorStoreData(IsIndexed = true)] public string Tenant { get; set; } = "";
-    [VectorStoreData(IsFullTextIndexed = true)] public string Text { get; set; } = "";
-    [VectorStoreVector(768, DistanceFunction = DistanceFunction.CosineSimilarity)]
-    public float[] Vector { get; set; } = [];
-}
+using System.Text.Json.Serialization;
 
 using var store = FaroVectorStore.InMemory(new FaroVectorStoreOptions
 {
@@ -180,6 +172,20 @@ await foreach (var result in articles.SearchAsync(queryEmbedding, 10, new Vector
 {
     Console.WriteLine(result.Record.Id);
 }
+
+public sealed class Article
+{
+    [VectorStoreKey] public string Id { get; set; } = "";
+    [VectorStoreData(IsIndexed = true)] public string Tenant { get; set; } = "";
+    [VectorStoreData(IsIndexed = true)] public int Year { get; set; }
+    [VectorStoreData(IsIndexed = true)] public string[] Tags { get; set; } = [];
+    [VectorStoreData(IsFullTextIndexed = true)] public string Text { get; set; } = "";
+    [VectorStoreVector(768, DistanceFunction = DistanceFunction.CosineSimilarity)]
+    public float[] Vector { get; set; } = [];
+}
+
+[JsonSerializable(typeof(Article))]
+internal sealed partial class ArticleContext : JsonSerializerContext { }
 ```
 
 O tradutor LINQ cobre `&&`, `||`, `!`, igualdade, faixas numéricas, bool e `Contains` em campos de tag/keyword; expressões não suportadas lançam `NotSupportedException`. Para aplicações trimmed, use `GetDynamicCollection` com definição explícita.
@@ -187,7 +193,7 @@ O tradutor LINQ cobre `&&`, `||`, `!`, igualdade, faixas numéricas, bool e `Con
 ## Banco de dados, persistência e durabilidade
 
 ```csharp
-using var db = FaroDb.Open("knowledge.faro", new FaroOptions
+using var db = FaroDb.Open(databasePath, new FaroOptions
 {
     Durability = Durability.Batched, // Always | Batched (padrão) | None
 });

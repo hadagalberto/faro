@@ -79,6 +79,10 @@ internal sealed class CollectionDefinition
     internal StoredField[] Fields { get; }
     internal string? FullTextField { get; }
 
+    internal long VectorByteLength => Distance == Distance.Hamming
+        ? BitVectors.WordsFor(Dimensions) * (long)sizeof(ulong)
+        : Dimensions * (long)sizeof(float);
+
     internal HnswOptions ToHnswOptions() => new()
     {
         Dimensions = Dimensions,
@@ -156,11 +160,7 @@ internal sealed class CollectionDefinition
         double? quantile = reader.ReadNullableDouble();
         double k1 = reader.ReadDouble();
         double b = reader.ReadDouble();
-        int fieldCount = reader.ReadInt32();
-        if (fieldCount < 0 || fieldCount > 1024)
-        {
-            throw new InvalidDataException("invalid payload field count");
-        }
+        int fieldCount = reader.ReadCount(5, 1024, "payload field");
 
         var fields = new StoredField[fieldCount];
         for (int i = 0; i < fieldCount; i++)

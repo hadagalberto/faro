@@ -487,26 +487,27 @@ public class FaroDbTests : PersistenceTestBase
     }
 
     [Fact]
-    public void OpenWhileAnotherProcessHoldsIt_ThrowsLockedException()
+    public async Task OpenWhileAnotherProcessHoldsIt_ThrowsLockedException()
     {
         string path = DbPath();
         using System.Diagnostics.Process child = System.Diagnostics.Process.Start(
             CrashWorkerProcess.StartInfoWithInput(path, ((int)Durability.Batched).ToString(), "0", "hold-open"))!;
+        using CancellationTokenSource deadline = CrashWorkerProcess.Deadline();
+        Task<string> errors = CrashWorkerProcess.Capture(child.StandardError, deadline.Token);
         try
         {
-            Assert.Equal("ready", child.StandardOutput.ReadLine());
+            Assert.Equal("ready", await CrashWorkerProcess.ReadStatus(child.StandardOutput, deadline.Token));
             Assert.Throws<FaroDatabaseLockedException>(() => FaroDb.Open(path));
+            await child.StandardInput.WriteLineAsync(ReadOnlyMemory<char>.Empty, deadline.Token);
+            await child.StandardInput.FlushAsync(deadline.Token);
+            await child.WaitForExitAsync(deadline.Token);
         }
         finally
         {
-            child.StandardInput.WriteLine();
-            child.StandardInput.Flush();
-            if (!child.WaitForExit(TimeSpan.FromMinutes(1)))
-            {
-                child.Kill();
-            }
+            CrashWorkerProcess.KillIfRunning(child);
         }
 
+        Assert.Equal(string.Empty, await errors);
         Assert.Equal(0, child.ExitCode);
         using var reopened = FaroDb.Open(path); // the lock went away with the other process
         Assert.Empty(reopened.CollectionNames);

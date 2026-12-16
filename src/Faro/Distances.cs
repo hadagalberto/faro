@@ -61,13 +61,8 @@ public static class Distances
     {
         ValidateSameLength(a, b);
 
-        double aa = 0;
-        double bb = 0;
-        for (int i = 0; i < a.Length; i++)
-        {
-            aa += (double)a[i] * a[i];
-            bb += (double)b[i] * b[i];
-        }
+        double aa = SumSquaresDouble(a);
+        double bb = SumSquaresDouble(b);
 
         if (aa == 0 || bb == 0)
         {
@@ -141,7 +136,7 @@ public static class Distances
 
     /// <summary>Returns the L2 norm (Euclidean length) of a vector.</summary>
     /// <param name="vector">The vector.</param>
-    public static float Norm(ReadOnlySpan<float> vector) => MathF.Sqrt(VectorKernels.SumSquares(vector));
+    public static float Norm(ReadOnlySpan<float> vector) => (float)NormalizationNorm(vector);
 
     /// <summary>
     /// Normalizes a vector to unit length, in place. A zero vector is left unchanged (its norm
@@ -151,20 +146,14 @@ public static class Distances
     /// <returns>The norm of the vector before normalization.</returns>
     public static float Normalize(Span<float> vector)
     {
-        float sumSquares = VectorKernels.SumSquares(vector);
-        if (sumSquares == 0f)
+        double norm = NormalizationNorm(vector);
+        if (norm == 0)
         {
             return 0f;
         }
 
-        float norm = MathF.Sqrt(sumSquares);
-        float inverse = 1f / norm;
-        for (int i = 0; i < vector.Length; i++)
-        {
-            vector[i] *= inverse;
-        }
-
-        return norm;
+        Scale(vector, vector, norm);
+        return (float)norm;
     }
 
     /// <summary>
@@ -181,18 +170,54 @@ public static class Distances
             throw new ArgumentException($"destination must have the same length as source ({source.Length}), got {destination.Length}.", nameof(destination));
         }
 
-        float sumSquares = VectorKernels.SumSquares(source);
-        if (sumSquares == 0f)
+        double norm = NormalizationNorm(source);
+        if (norm == 0)
         {
             source.CopyTo(destination);
             return;
         }
 
-        float inverse = 1f / MathF.Sqrt(sumSquares);
-        for (int i = 0; i < source.Length; i++)
+        Scale(source, destination, norm);
+    }
+
+    private static double NormalizationNorm(ReadOnlySpan<float> vector)
+    {
+        float squares = VectorKernels.SumSquares(vector);
+        // Subnormal squares have already lost precision. Double covers the full finite float
+        // exponent range, including the reciprocal of the smallest positive float.
+        return float.IsNormal(squares) ? MathF.Sqrt(squares) : Math.Sqrt(SumSquaresDouble(vector));
+    }
+
+    private static void Scale(ReadOnlySpan<float> source, Span<float> destination, double norm)
+    {
+        double inverse = 1 / norm;
+        // Preserve the usual float calculation and its rounding on existing normalized vectors.
+        if (norm >= MathF.Sqrt(1.17549435E-38f) && norm <= MathF.Sqrt(float.MaxValue))
         {
-            destination[i] = source[i] * inverse;
+            float factor = 1f / (float)norm;
+            for (int i = 0; i < source.Length; i++)
+            {
+                destination[i] = source[i] * factor;
+            }
         }
+        else
+        {
+            for (int i = 0; i < source.Length; i++)
+            {
+                destination[i] = (float)(source[i] * inverse);
+            }
+        }
+    }
+
+    private static double SumSquaresDouble(ReadOnlySpan<float> vector)
+    {
+        double sum = 0;
+        foreach (float value in vector)
+        {
+            sum += (double)value * value;
+        }
+
+        return sum;
     }
 
     /// <summary>Returns whether a lower metric value means "closer" for the given distance kind (false for DotProduct).</summary>

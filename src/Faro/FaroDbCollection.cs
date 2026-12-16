@@ -89,8 +89,9 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
             indexOptions.EfSearch = definition.EfSearch;
         }
 
-        var index = new HnswIndex(indexOptions);
-        _collection = new FaroCollection<TPayload>(schema, serializer, index, options);
+        var index = new HnswIndex(indexOptions, db.Gate);
+        var bm25 = new Bm25Index(options.Bm25K1 ?? definition.Bm25K1, options.Bm25B ?? definition.Bm25B);
+        _collection = new FaroCollection<TPayload>(schema, serializer, index, options, bm25);
 
         index.Restore(state.SnapshotNodes(), db.MappedVectors, db.VectorOffsets(definition.Id));
         foreach (PersistedRecord record in state.SnapshotRecords())
@@ -102,7 +103,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
                     $"persisted payload for internal id {record.InternalId} deserialized to null");
             }
 
-            _collection.ReplacePayload(record.InternalId, payload, record.Payload);
+            _collection.ReplacePayload(record.InternalId, _collection.PreparePayload(payload, record.Payload));
             var reader = new ByteReader(record.Key);
             TKey key = KeyCodec<TKey>.Read(ref reader);
             _keyToId[key] = record.InternalId;
@@ -120,6 +121,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
             _db.Gate.EnterReadLock();
             try
             {
+                _db.ValidateCollection(_state);
                 return _collection.Count;
             }
             finally
@@ -146,6 +148,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
             _db.Gate.EnterReadLock();
             try
             {
+                _db.ValidateCollection(_state);
                 return _keyToId.Keys.ToArray();
             }
             finally
@@ -231,6 +234,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
             _db.Gate.EnterReadLock();
             try
             {
+                _db.ValidateCollection(_state);
                 if (!_keyToId.TryRemove(key, out int id))
                 {
                     return false;
@@ -265,6 +269,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         _db.Gate.EnterReadLock();
         try
         {
+            _db.ValidateCollection(_state);
             if (!_keyToId.TryGetValue(key, out int id))
             {
                 payload = null;
@@ -287,6 +292,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         _db.Gate.EnterReadLock();
         try
         {
+            _db.ValidateCollection(_state);
             return _keyToId.ContainsKey(key);
         }
         finally
@@ -310,6 +316,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         _db.Gate.EnterReadLock();
         try
         {
+            _db.ValidateCollection(_state);
             _collection.ValidateFilterFields(filter);
             int[] ids = _collection.EvaluateFilter(filter).ToArray();
             Array.Sort(ids);
@@ -349,6 +356,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         _db.Gate.EnterReadLock();
         try
         {
+            _db.ValidateCollection(_state);
             SearchResult[] hits = _collection.Search(query, k, filter, efSearch);
             var result = new List<SearchHit<TKey>>(hits.Length);
             foreach (SearchResult hit in hits)
@@ -400,6 +408,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         _db.Gate.EnterReadLock();
         try
         {
+            _db.ValidateCollection(_state);
             HybridResult[] hits = _collection.HybridSearch(query, text, k, fusion, filter, efSearch);
             var result = new List<HybridHit<TKey>>(hits.Length);
             foreach (HybridResult hit in hits)
@@ -450,6 +459,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         _db.Gate.EnterReadLock();
         try
         {
+            _db.ValidateCollection(_state);
             _collection.Compact();
         }
         finally
@@ -460,8 +470,8 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
 
     Bm25Snapshot IPersistedCollection.GetTextSnapshot() => _collection.TextIndex.Export();
 
-    void IPersistedCollection.Rebind(MappedVectorRegion region) =>
-        _collection.Index.RebindMappedVectors(region);
+    void IPersistedCollection.Rebind(MappedVectorRegion region, IReadOnlyDictionary<int, long> offsets) =>
+        _collection.Index.RebindMappedVectors(region, offsets);
 
     private void UpsertCore(TKey key, ReadOnlySpan<float> vector, TPayload payload)
     {
@@ -471,23 +481,26 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
             _db.Gate.EnterReadLock();
             try
             {
+                _db.ValidateCollection(_state);
+                byte[] encodedKey = EncodeKey(key);
                 byte[] serialized = _serializer.Serialize(payload);
+                PreparedPayload<TPayload> prepared = _collection.PreparePayload(payload, serialized);
                 int id;
                 if (_keyToId.TryGetValue(key, out id) &&
                     _collection.Index.IsAlive(id) &&
                     _collection.Index.Replace(id, vector))
                 {
-                    _collection.ReplacePayload(id, payload, serialized);
+                    _collection.ReplacePayload(id, prepared);
                 }
                 else
                 {
-                    id = _collection.AddCore(vector, payload, serialized);
+                    id = _collection.AddCore(vector, prepared);
                     _keyToId[key] = id;
                     _idToKey[id] = key;
                 }
 
                 PersistedNode node = _collection.Index.ExportNode(id);
-                var record = new PersistedRecord(id, EncodeKey(key), serialized);
+                var record = new PersistedRecord(id, encodedKey, serialized);
                 _state.ApplyUpsert(node, record);
                 _db.AppendUpsert(_collectionId, node, record);
             }

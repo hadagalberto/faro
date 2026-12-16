@@ -10,35 +10,23 @@ namespace Faro.Persistence;
 /// </remarks>
 internal static class Crc32C
 {
+    internal const uint Initial = uint.MaxValue;
     private static readonly uint[] Table = BuildTable();
 
     /// <summary>Computes the CRC32C of a byte span.</summary>
-    internal static uint Compute(ReadOnlySpan<byte> data)
-    {
-        uint crc = 0xFFFFFFFFu;
-        for (int i = 0; i < data.Length; i++)
-        {
-            crc = Table[(byte)(crc ^ data[i])] ^ (crc >> 8);
-        }
-
-        return crc ^ 0xFFFFFFFFu;
-    }
+    internal static uint Compute(ReadOnlySpan<byte> data) => ~Update(Initial, data);
 
     /// <summary>Computes the CRC32C of the concatenation of two spans.</summary>
-    internal static uint Compute(ReadOnlySpan<byte> first, ReadOnlySpan<byte> second)
+    internal static uint Compute(ReadOnlySpan<byte> first, ReadOnlySpan<byte> second) => ~Update(Update(Initial, first), second);
+
+    internal static uint Update(uint crc, ReadOnlySpan<byte> data)
     {
-        uint crc = 0xFFFFFFFFu;
-        for (int i = 0; i < first.Length; i++)
+        foreach (byte value in data)
         {
-            crc = Table[(byte)(crc ^ first[i])] ^ (crc >> 8);
+            crc = Table[(byte)(crc ^ value)] ^ (crc >> 8);
         }
 
-        for (int i = 0; i < second.Length; i++)
-        {
-            crc = Table[(byte)(crc ^ second[i])] ^ (crc >> 8);
-        }
-
-        return crc ^ 0xFFFFFFFFu;
+        return crc;
     }
 
     private static uint[] BuildTable()

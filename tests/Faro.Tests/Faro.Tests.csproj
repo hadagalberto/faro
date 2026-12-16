@@ -13,9 +13,19 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Faro\Faro.csproj" />
+    <ProjectReference Include="..\..\src\Faro.VectorData\Faro.VectorData.csproj" />
     <!-- Built (not referenced) so crash tests can launch it as a separate process. -->
     <ProjectReference Include="..\Faro.CrashWorker\Faro.CrashWorker.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\benchmarks\Faro.AnnCompare\Faro.AnnCompare.csproj" ReferenceOutputAssembly="false" Condition="'$(TargetFramework)' == 'net10.0'" />
+    <ProjectReference Include="..\..\benchmarks\Faro.Benchmarks\Faro.Benchmarks.csproj" ReferenceOutputAssembly="false" Condition="'$(TargetFramework)' == 'net10.0'" />
   </ItemGroup>
+
+  <Target Name="CopyReadmeJsonGenerator" AfterTargets="Build" Condition="'$(TargetFramework)' != ''">
+    <ItemGroup>
+      <ReadmeJsonGenerator Include="@(Analyzer)" Condition="'%(Filename)' == 'System.Text.Json.SourceGeneration'" />
+    </ItemGroup>
+    <Copy SourceFiles="@(ReadmeJsonGenerator)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
 
   <ItemGroup>
     <Compile Include="..\Shared\DeterministicRandom.cs" Link="Shared\DeterministicRandom.cs" />

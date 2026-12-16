@@ -55,6 +55,7 @@ internal static class FaroVectorDataMapping
             (Distance.DotProduct, DistanceFunction.DotProductSimilarity) => raw,
             (Distance.DotProduct, DistanceFunction.NegativeDotProductSimilarity) => -raw,
             (Distance.DotProduct, null or "") => raw,
+            (Distance.Euclidean, DistanceFunction.EuclideanDistance) => Math.Sqrt(raw),
             _ => raw,
         };
     }

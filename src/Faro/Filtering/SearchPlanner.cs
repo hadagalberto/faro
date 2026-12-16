@@ -89,8 +89,8 @@ public sealed class SearchPlanner
             return new SearchDecision(SearchStrategy.ExactCandidates, candidateCount, totalCount, selectivity, baseEf);
         }
 
-        double widened = Math.Ceiling(baseEf / Math.Max(selectivity, 1e-6));
-        int effectiveEf = (int)Math.Clamp(widened, baseEf, MaxEf);
+        double widened = Math.Ceiling(baseEf / selectivity);
+        int effectiveEf = (int)Math.Min(widened, MaxEf);
         return new SearchDecision(SearchStrategy.FilteredTraversal, candidateCount, totalCount, selectivity, effectiveEf);
     }
 }

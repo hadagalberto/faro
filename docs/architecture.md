@@ -13,11 +13,11 @@ The core is intentionally dependency-free (only `System.Numerics.Tensors` is all
 
 ## Metric convention
 
-`Distance` is either a distance (lower is closer: Cosine, Euclidean, Hamming) or a similarity (higher is closer: DotProduct). `Distances.LowerIsCloser(distance)` is the single source of truth for ordering decisions. All public results are best-first with ascending id as the final tie-break, so they are deterministic across CPU vendors and thread counts.
+`Distance` is a distance for cosine, squared Euclidean, and Hamming, where lower is closer. Dot product is a similarity, where higher is closer. `Distances.LowerIsCloser(distance)` controls ordering. Core results are best-first with ascending internal id for exact score ties. SIMD widths can round floating-point scores differently for near ties.
 
 ## Distance kernels
 
-`VectorKernels` and `BitKernels` each expose four explicit paths — `Vector512`, `Vector256`, `Vector128`, scalar — selected by `IsHardwareAccelerated` at runtime. The dispatcher contains no virtual calls; the scalar twins accumulate in `double` and double as the reference implementations used by both the equivalence tests and the naive recall ground truth. Remainders after the last full SIMD block are handled by a scalar tail loop.
+`VectorKernels` and `BitKernels` expose `Vector512`, `Vector256`, `Vector128`, and scalar paths, selected at runtime. Scalar floating-point metric implementations accumulate in `double`. Cosine and normalization use double precision when float intermediates overflow or underflow. The recall tests use a separate double-precision brute-force oracle. Scalar tail loops handle remainders.
 
 ## Pooled search structures
 
@@ -49,7 +49,7 @@ Both paths produce identical `(id, score)` sequences because every heap uses a t
 
 Topology snapshots are captured under a short state lock; distance work and neighbour updates happen outside it. Each node has its own gate, adjacency arrays are copy-on-write, and locks are always taken in ascending id order, so inserts run concurrently with each other and with lock-free searches. Besides the bounded Algorithm 4 links, each node keeps a reciprocal spine edge to the closest surviving neighbour at each layer. The spine is exempt from pruning and is traversed by searches, which guarantees the live graph remains reachable from the entry point even in sparse regions.
 
-`Delete` marks a tombstone, sweeps every node for references to it, repairs surviving neighbours by distance-ranked links and re-connects the spine. `Compact()` rebuilds the entire graph from live vectors at the same ids and levels, atomically publishing the new topology so in-flight searches finish against the old snapshot.
+`Delete` marks a tombstone, uses a reverse index to find incoming links, repairs surviving neighbours by distance-ranked links, and reconnects the spine. `Compact()` rebuilds the graph from live vectors at the same ids and levels, then publishes the new topology.
 
 ## Quantization
 
@@ -63,11 +63,11 @@ An index with `Quantization` stores codes alongside full vectors. The first pass
 
 `Filter` is an immutable tree. `Evaluate` over the index snapshot yields the exact candidate id set (set intersection for `&`, union for `|`, complement for `!`), while `Matches` evaluates the same tree against one stored payload during traversal. `SearchPlanner` compares candidate fraction to `ExactThreshold`: at or below it the candidates are scored exactly with the same SIMD kernels as the indexes; above it the HNSW layer-0 search applies the predicate at visit time, seeds the beam with indexed ids, and widens `ef` to `min(MaxEf, ceil(baseEf / selectivity))`. Upper layers are unfiltered and only choose an entry point.
 
-`Tokenizer` uses FormD decomposition and drops non-spacing marks to fold accents, lowercases with `char.ToLowerInvariant`, splits on non-letter/digit runes and removes pluggable en/pt stopwords. `Bm25Index` keeps term -> (doc -> tf) postings and document lengths; scores use Robertson/Zaragoza idf and tf saturation. `Fusion` merges vector and BM25 rankings with RRF (`1/(k+rank)`) or min-max normalized weighted scores, with ascending id as the final tie-break.
+`Tokenizer` uses FormD decomposition and drops non-spacing marks to fold accents. It lowercases Unicode scalar values with `Rune.ToLowerInvariant`, splits on non-letter/digit runes, and removes pluggable en/pt stopwords. `Bm25Index` keeps term postings and document lengths. Scores use Robertson/Zaragoza idf and tf saturation. `Fusion` merges vector and BM25 rankings with RRF (`1/(k+rank)`) or min-max normalized weighted scores, with ascending id as the final tie-break.
 
 ## Persistence (milestone 5)
 
-`FaroDb` owns a serializer-independent `DatabaseState` that mirrors every committed collection, node and payload. Writes append a self-contained WAL record (CRC32C, Castagnoli), update the in-memory indexes and update that state. Opening reads the checkpoint, validates every page checksum, replays the WAL and truncates a torn tail. Checkpoints write a new file to `<path>.tmp`, flush, atomically rename it, reset the WAL and rebind the memory map. Stored vectors are read directly from the mapped page; vectors added since the last checkpoint use owned arrays. The in-memory graph is rebuilt from vectors and levels on open, because a WAL upsert cannot carry reciprocal link changes made to older nodes. Keys (`int`, `long`, `Guid`, `string`) are encoded independently of the payload serializer. See [file-format.md](file-format.md) for byte-level details.
+`FaroDb` owns a serializer-independent `DatabaseState` that mirrors each committed collection, node, and payload. A write prepares the payload, updates the in-memory indexes and state, and appends a self-contained CRC32C WAL record before returning. Opening validates checkpoint pages, streams WAL frames, and truncates a torn tail. Checkpoints write `<path>.tmp`, flush, atomically rename, rebind the memory map using the new vector offsets, and reset the WAL. Restore loads stored adjacency, completes reciprocal links missing from WAL snapshots, and repairs unreachable nodes. Keys (`int`, `long`, `Guid`, `string`) use an encoding independent of the payload serializer. See [file-format.md](file-format.md) for byte-level details.
 
 ## Verification
 

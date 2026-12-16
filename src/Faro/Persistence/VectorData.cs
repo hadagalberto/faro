@@ -32,8 +32,6 @@ internal sealed class VectorData
 
     internal bool IsBits => _isBits;
 
-    internal long MappedByteOffset => _offsetBytes;
-
     internal int Count => _count;
 
     internal static VectorData FromFloats(float[] floats) => new(floats, null, null, 0, floats.Length, false);
@@ -46,9 +44,9 @@ internal sealed class VectorData
     internal static VectorData MappedBits(MappedVectorRegion region, long byteOffset, int count) =>
         new(null, null, region, byteOffset, count, true);
 
-    internal VectorData Remap(MappedVectorRegion region) => _isBits
-        ? MappedBits(region, _offsetBytes, _count)
-        : MappedFloats(region, _offsetBytes, _count);
+    internal VectorData Remap(MappedVectorRegion region, long offset) => _isBits
+        ? MappedBits(region, offset, _count)
+        : MappedFloats(region, offset, _count);
 
     internal ReadOnlySpan<float> Floats
     {

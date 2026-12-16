@@ -52,13 +52,21 @@ internal sealed class CollectionState
         }
     }
 
-    internal void ApplyUpsert(PersistedNode node, PersistedRecord record)
+    internal void ApplyUpsert(PersistedNode node, PersistedRecord record, bool validateIdentity = false)
     {
         lock (_gate)
         {
+            string key = record.KeyToken;
+            if (validateIdentity &&
+                ((_records.TryGetValue(record.InternalId, out PersistedRecord? prior) && !prior.Key.AsSpan().SequenceEqual(record.Key)) ||
+                 (_keyToId.TryGetValue(key, out int owner) && owner != record.InternalId)))
+            {
+                throw new InvalidDataException("upsert conflicts with the existing key-to-node mapping");
+            }
+
             _nodes[node.Id] = node;
             _records[record.InternalId] = record;
-            _keyToId[record.KeyToken] = record.InternalId;
+            _keyToId[key] = record.InternalId;
             NextId = Math.Max(NextId, node.Id + 1);
         }
     }
@@ -141,6 +149,14 @@ internal sealed class DatabaseState
 
     internal CollectionState Add(CollectionDefinition definition)
     {
+        var state = new CollectionState(definition);
+        Add(state);
+        return state;
+    }
+
+    internal void Add(CollectionState state)
+    {
+        CollectionDefinition definition = state.Definition;
         lock (_gate)
         {
             if (_byName.ContainsKey(definition.Name))
@@ -148,11 +164,9 @@ internal sealed class DatabaseState
                 throw new InvalidOperationException($"collection '{definition.Name}' already exists");
             }
 
-            var state = new CollectionState(definition);
             _byId.Add(definition.Id, state);
             _byName.Add(definition.Name, state);
             _nextCollectionId = Math.Max(_nextCollectionId, definition.Id + 1);
-            return state;
         }
     }
 

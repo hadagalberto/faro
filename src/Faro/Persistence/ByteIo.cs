@@ -6,6 +6,7 @@ namespace Faro.Persistence;
 /// <summary>Growable little-endian byte writer shared by the WAL and checkpoint encoder.</summary>
 internal sealed class ByteWriter
 {
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private byte[] _buffer;
     private int _length;
 
@@ -86,10 +87,10 @@ internal sealed class ByteWriter
     internal ByteWriter WriteString(string value)
     {
         ArgumentNullException.ThrowIfNull(value);
-        int count = Encoding.UTF8.GetByteCount(value);
+        int count = StrictUtf8.GetByteCount(value);
         WriteInt32(count);
         Ensure(count);
-        Encoding.UTF8.GetBytes(value, _buffer.AsSpan(_length));
+        StrictUtf8.GetBytes(value, _buffer.AsSpan(_length));
         _length += count;
         return this;
     }
@@ -128,6 +129,7 @@ internal sealed class ByteWriter
 /// <summary>Bounded little-endian byte reader; every read validates the remaining length.</summary>
 internal sealed class ByteReader
 {
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private readonly ReadOnlyMemory<byte> _memory;
     private int _offset;
 
@@ -196,7 +198,31 @@ internal sealed class ByteReader
         return BitConverter.Int64BitsToDouble(bits);
     }
 
-    internal bool ReadBool() => ReadByte() != 0;
+    internal bool ReadBool() => ReadByte() switch
+    {
+        0 => false,
+        1 => true,
+        _ => throw new InvalidDataException("invalid boolean encoding"),
+    };
+
+    internal int ReadCount(int minimumItemBytes, int maximum, string field)
+    {
+        int count = ReadInt32();
+        if (count < 0 || count > maximum || count > Remaining / minimumItemBytes)
+        {
+            throw new InvalidDataException($"invalid {field} count");
+        }
+
+        return count;
+    }
+
+    internal void RequireEnd()
+    {
+        if (!EndOfStream)
+        {
+            throw new InvalidDataException("unexpected trailing bytes in persistence record");
+        }
+    }
 
     internal ReadOnlyMemory<byte> ReadRaw(int count)
     {
@@ -220,7 +246,14 @@ internal sealed class ByteReader
     internal string ReadString()
     {
         ReadOnlyMemory<byte> bytes = ReadBlob();
-        return Encoding.UTF8.GetString(bytes.Span);
+        try
+        {
+            return StrictUtf8.GetString(bytes.Span);
+        }
+        catch (DecoderFallbackException error)
+        {
+            throw new InvalidDataException("invalid UTF-8 in persistence record", error);
+        }
     }
 
     internal string? ReadNullableString() => ReadBool() ? ReadString() : null;

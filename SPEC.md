@@ -53,11 +53,13 @@ README.md + README.pt-BR.md, docs/ (architecture.md, file-format.md, tuning.md),
    Crash tests: simulate torn writes / truncated WAL at random offsets → reopening yields a consistent DB containing a prefix of committed ops.
 7. **API**
    ```csharp
-   using var db = FaroDb.Open("knowledge.faro", new FaroOptions { Durability = Durability.Batched });
-   var docs = db.GetOrCreateCollection<Doc>("docs", new CollectionOptions {
+   using var db = FaroDb.Open(databasePath, new FaroOptions { Durability = Durability.Batched });
+   var docs = db.GetOrCreateCollection<string, Doc>("docs", new CollectionOptions<Doc> {
        Dimensions = 768, Distance = Distance.Cosine,
        Index = new HnswOptions { M = 16, EfConstruction = 200 },
        Quantization = Quantization.Int8(rescore: 4),
+       Schema = schema,
+       TypeInfo = DocContext.Default.Doc,
        FullTextField = d => d.Text });
    docs.Upsert(id, vector, doc);            // also UpsertBatch(IEnumerable<...>) parallelised
    var hits = docs.Search(queryVector, k: 10, filter: Filter.Eq("tenant", "acme"), efSearch: 64);

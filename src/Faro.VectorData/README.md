@@ -1,7 +1,7 @@
 # Faro.VectorData
 
 Connector for [`Microsoft.Extensions.VectorData.Abstractions`](https://www.nuget.org/packages/Microsoft.Extensions.VectorData.Abstractions)
-11.0.0 (latest stable). It maps the abstractions' record model onto Faro collections so Faro can
+11.0.0. It maps the abstractions' record model onto Faro collections so Faro can
 be used from Semantic Kernel / Microsoft.Extensions.AI pipelines.
 
 ## What is implemented

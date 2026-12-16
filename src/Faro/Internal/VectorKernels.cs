@@ -91,7 +91,7 @@ internal static class VectorKernels
             sum += a[i] * b[i];
         }
 
-        return sum;
+        return float.IsFinite(sum) ? sum : DotScalar(a, b);
     }
 
     /// <summary>Inner product computed with 256-bit vectors.</summary>
@@ -126,7 +126,7 @@ internal static class VectorKernels
             sum += a[i] * b[i];
         }
 
-        return sum;
+        return float.IsFinite(sum) ? sum : DotScalar(a, b);
     }
 
     /// <summary>Inner product computed with 512-bit vectors.</summary>
@@ -161,7 +161,7 @@ internal static class VectorKernels
             sum += a[i] * b[i];
         }
 
-        return sum;
+        return float.IsFinite(sum) ? sum : DotScalar(a, b);
     }
 
     /// <summary>Returns the sum of squared components (squared L2 norm) using the widest hardware-accelerated vector path.</summary>
@@ -437,14 +437,16 @@ internal static class VectorKernels
     /// </summary>
     public static float Cosine(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
     {
+        RequireSameLength(a.Length, b.Length);
         float aa = SumSquares(a);
         float bb = SumSquares(b);
-        if (aa == 0f || bb == 0f)
+        float product = aa * bb;
+        if (!float.IsNormal(aa) || !float.IsNormal(bb) || !float.IsNormal(product))
         {
-            return 1f;
+            return Distances.CosineScalar(a, b);
         }
 
-        float cos = Dot(a, b) / MathF.Sqrt(aa * bb);
+        float cos = Dot(a, b) / MathF.Sqrt(product);
         if (cos > 1f)
         {
             cos = 1f;

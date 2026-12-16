@@ -43,14 +43,14 @@ All integers are little-endian. Padding bytes are zero. Checkpoints are built in
 
 Both the page-table checksum and the generation sit inside bytes `[0,64)`, so the header checksum covers them too.
 
-A missing file, a bad magic/version/header size or a header checksum mismatch raises `InvalidDataException` on open. Everything else that is damaged or inconsistent raises `FaroCorruptionException` — it is never silently treated as absent:
+A missing checkpoint is valid for a new or WAL-only database. A bad magic, version, header size, or header checksum raises `InvalidDataException`. The following damage raises `FaroCorruptionException` in strict recovery:
 
 - a page-table checksum mismatch (version 2);
 - a page with a bad checksum, an out-of-range offset/length, or a malformed but CRC-valid body;
 - an unknown page kind, or two pages of the same kind for one collection;
 - a definition page whose collection id differs from its page-table entry, or two collections with the same name;
 - a collection that lacks any of its five pages (definition, vectors, graph, payloads, text), including pages whose collection id has no definition;
-- vector and graph pages that disagree on the node set, a vector of the wrong size, or a payload record for a missing or deleted node;
+- vector and graph pages that disagree on the node set, a vector of the wrong size, or a mismatch between live nodes and keyed payload records;
 - a header collection count that differs from the collections in the page table.
 
 Version 1 files (no page-table checksum, no generation) are still read; the structural checks above apply to them as well. The next checkpoint writes version 2. `FaroDb.OpenWithRecovery` (or `FaroOptions.Recovery = CheckpointRecovery.Salvage`) opts in to skipping damage and reports every skipped region on `FaroDb.RecoveryReport`. Salvage drops a damaged collection as a whole — it never loads part of a collection — and the checkpoint file is not rewritten by that open. Offsets are read as 64-bit values from a stream, so files larger than 2 GB are supported.
@@ -74,10 +74,12 @@ Page kinds: `1` collection definition, `2` vectors, `3` graph, `4` payloads, `5`
 ### Page contents
 
 - **Collection definition**: collection id, name, key kind (`int32=1`, `int64=2`, `guid=3`, `string=4`), dimensions, distance, normalization flag, HNSW tunables (`M`, `EfConstruction`, `EfSearch`, optional seed/level multiplier, Algorithm 4 flags, `Mc`), quantization kind/rescore/quantile, BM25 `k1`/`b`, declared field names and kinds, and the full-text field name.
-- **Vector page**: node count, then per node: id (`int32`), level (`int32`), deleted flag (`byte`), length-prefixed stored vector. Non-Hamming vectors are `dimensions × 4` bytes of `float32`; Hamming vectors are `ceil(dimensions/64) × 8` bytes of packed sign bits.
+- **Vector page**: slot count, then per slot: id (`int32`), level (`int32`), deleted flag (`byte`), and length-prefixed stored vector. Non-Hamming vectors are `dimensions × 4` bytes of `float32`. Hamming vectors are `ceil(dimensions/64) × 8` bytes of packed sign bits. A recovered WAL prefix may contain a higher id before a lower one. Checkpointing fills missing slots with unkeyed tombstones to preserve the surviving ids.
 - **Graph page**: node count, then per node: id and its neighbour/backbone layers (layer count, then each layer's id count and ids).
 - **Payload page**: record count, then per record: internal vector id, length-prefixed encoded key, length-prefixed serialized payload (UTF-8 JSON produced by a source-generated `JsonTypeInfo<T>`).
-- **Text page**: document count, then per document: id, token count, `(term, tf)` pairs, and the document length. BM25 is rebuilt from the typed payloads on materialisation so replay never needs a user-supplied serializer or tokenizer.
+- **Text page**: document count, then per document: id, total token count, distinct term count, and length-prefixed `(UTF-8 term, int32 frequency)` pairs. BM25 is rebuilt from typed payloads on materialisation so replay can proceed before the caller provides a serializer and tokenizer.
+
+Encoded integer keys use the file's little-endian order. GUID keys follow the byte order of .NET's `Guid.ToByteArray()` overload without arguments. String keys use a length-prefixed UTF-8 scalar sequence. See [the .NET GUID byte-order documentation](https://learn.microsoft.com/dotnet/api/system.guid.tobytearray) and [RFC 3629 §3](https://www.rfc-editor.org/rfc/rfc3629#section-3).
 
 HNSW adjacency pages are the authoritative graph on open: the stored per-layer neighbours and backbone links are loaded directly, so reopening an index is linear in the number of edges instead of rebuilding the graph from vectors. A WAL upsert records the links chosen for one newly inserted node but not the reciprocal links added to older nodes; open completes those asymmetric edges (and drops links to absent or tombstoned nodes) in a linear pass, then re-links any live node that is no longer reachable from the entry point (delete repairs are not persisted). See `HnswIndex.Restore` / `RestoreReciprocalLinks` / `RepairUnreachableNodes`.
 
@@ -121,7 +123,7 @@ The scan stops at the first frame with a partial header, a length that runs past
 - **Torn tail.** No CRC-valid frame starts anywhere after the bad one. A crash can only cut the end of the log, so the incomplete record was never acknowledged as durable. Every earlier record is replayed, the file is truncated to the last valid frame, and `RecoveryReport` gets a `TornTail` entry with the offset and the number of bytes dropped. This happens in both recovery modes.
 - **Mid-log damage.** A CRC-valid frame starts somewhere after the bad one, so committed records sit behind the damage. Strict mode raises `FaroCorruptionException` and leaves the file untouched. Salvage mode copies the log to `<path>.wal.corrupt`, reports a `Corruption` entry, replays the prefix and truncates the log at the damage so new records are not appended behind it.
 
-The search for a later frame tests every byte offset (the damaged frame's own length cannot be trusted). A candidate needs a known record type, a length that fits, and either the end of the file or another plausible frame header right after it before its CRC is computed, which keeps the search close to linear.
+The search for a later frame checks byte offsets for a known record type, a length that fits, and a matching CRC. This can find a valid frame followed by another damaged or incomplete frame. The scanner uses fixed-size buffers and caps checksum work relative to the damaged region's size. If that budget is exhausted, strict recovery reports corruption and preserves the file. Salvage keeps the proven prefix and copies the original WAL.
 
 One caveat applies to `Batched` and `None` mode after a power loss (not a process crash): the operating system may persist the unsynced end of the log out of order, which can look like mid-log damage. Strict open then refuses, and salvage keeps the prefix that was synced.
 

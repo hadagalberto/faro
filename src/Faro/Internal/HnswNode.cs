@@ -106,18 +106,18 @@ internal sealed class HnswNode
     }
 
     /// <summary>Points mapped vector slices at the newest checkpoint mapping.</summary>
-    internal void Rebind(MappedVectorRegion region)
+    internal void Rebind(MappedVectorRegion region, long offset)
     {
         VectorData vector = Vector;
         VectorData? bits = Bits;
         if (vector.IsMapped)
         {
-            Volatile.Write(ref _vector, vector.Remap(region));
+            Volatile.Write(ref _vector, vector.Remap(region, offset));
         }
 
         if (bits is { IsMapped: true })
         {
-            Volatile.Write(ref _bits, bits.Remap(region));
+            Volatile.Write(ref _bits, bits.Remap(region, offset));
         }
     }
 

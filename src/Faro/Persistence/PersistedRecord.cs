@@ -26,4 +26,26 @@ internal sealed class PersistedRecord
 
     internal static PersistedRecord Read(ByteReader reader) =>
         new(reader.ReadInt32(), reader.ReadBlob().ToArray(), reader.ReadBlob().ToArray());
+
+    internal void ValidateKey(KeyKind kind)
+    {
+        var reader = new ByteReader(Key);
+        switch (kind)
+        {
+            case KeyKind.Int32:
+                reader.ReadInt32();
+                break;
+            case KeyKind.Int64:
+                reader.ReadInt64();
+                break;
+            case KeyKind.Guid:
+                reader.ReadRaw(16);
+                break;
+            case KeyKind.String:
+                reader.ReadString();
+                break;
+        }
+
+        reader.RequireEnd();
+    }
 }

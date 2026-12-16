@@ -9,16 +9,17 @@ namespace Faro.VectorData;
 /// Configuration shared by every collection obtained from a <see cref="FaroVectorStore"/>.
 /// </summary>
 /// <remarks>
-/// Faro persists payloads with source-generated <see cref="System.Text.Json"/> metadata only, so a
-/// serializer for each record type must be supplied. Either register a
-/// <see cref="JsonSerializerContext"/> that knows all record types, or register individual
-/// <see cref="IPayloadSerializer{TRecord}"/> instances.
+/// By default records are stored as JSON written from the record model itself (no reflection and
+/// no source-generated context needed, Native AOT friendly). A serializer registered for a record
+/// type, through a <see cref="JsonSerializerContext"/> that knows the type or through
+/// <see cref="RegisterPayloadSerializer{TRecord}"/>, takes over for that type's typed collections,
+/// so data written with it keeps its format. Dynamic collections always use the model-driven JSON.
 /// </remarks>
 public sealed class FaroVectorStoreOptions
 {
     private readonly Dictionary<Type, object> _serializers = [];
 
-    /// <summary>A source-generated JSON context used to resolve payload serializers on demand.</summary>
+    /// <summary>Optional source-generated JSON context used to resolve payload serializers for typed collections.</summary>
     public JsonSerializerContext? JsonSerializerContext { get; set; }
 
     /// <summary>Optional default embedding generator applied to vector properties.</summary>
@@ -33,7 +34,7 @@ public sealed class FaroVectorStoreOptions
     /// <summary>Default search beam width applied when a search does not override it.</summary>
     public int? DefaultEfSearch { get; set; }
 
-    /// <summary>Registers an explicit AOT-safe serializer for one record type.</summary>
+    /// <summary>Registers an explicit AOT-safe serializer for one record type (typed collections only).</summary>
     /// <typeparam name="TRecord">The record type.</typeparam>
     /// <param name="serializer">The serializer to use.</param>
     /// <returns>This options instance.</returns>

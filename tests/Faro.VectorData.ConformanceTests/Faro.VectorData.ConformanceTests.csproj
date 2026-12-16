@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- Microsoft.Extensions.VectorData.ConformanceTests ships net10.0 (and net472/net11.0)
+         assets only, so this project runs the suite on net10.0. -->
+    <TargetFrameworks>net10.0</TargetFrameworks>
+    <IsPackable>false</IsPackable>
+    <OutputType>Exe</OutputType>
+    <!-- GetCollection is annotated RequiresUnreferencedCode/RequiresDynamicCode by the
+         abstractions; the suite builds its record models with reflection on purpose. -->
+    <NoWarn>$(NoWarn);IL2026;IL3050;xUnit1051</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" Version="4.0.3" />
+    <PackageReference Include="Microsoft.Extensions.VectorData.ConformanceTests" Version="11.1.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Faro.VectorData\Faro.VectorData.csproj" />
+  </ItemGroup>
+
+</Project>

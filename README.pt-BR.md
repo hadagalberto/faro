@@ -188,7 +188,7 @@ public sealed class Article
 internal sealed partial class ArticleContext : JsonSerializerContext { }
 ```
 
-O tradutor LINQ cobre `&&`, `||`, `!`, igualdade, faixas numéricas, bool e `Contains` em campos de tag/keyword; expressões não suportadas lançam `NotSupportedException`. Para aplicações trimmed, use `GetDynamicCollection` com definição explícita.
+O tradutor LINQ cobre `&&`, `||`, `!`, igualdade, faixas numéricas e de data/hora, bool e `Contains` em campos de tag/keyword; expressões não suportadas lançam `NotSupportedException`. Propriedades de dados também podem ser `Guid`, `DateTime`, `DateTimeOffset`, `DateOnly` ou `TimeOnly`. O contexto de serialização é opcional: sem ele, os registros são gravados como JSON gerado a partir do modelo. O conector roda a suíte de conformidade VectorData da Microsoft e aceita uma propriedade de vetor por registro. Para aplicações trimmed, use `GetDynamicCollection` com definição explícita.
 
 ## Banco de dados, persistência e durabilidade
 

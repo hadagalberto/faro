@@ -71,7 +71,7 @@ An index with `Quantization` stores codes alongside full vectors. The first pass
 
 ## Verification
 
-`tests/Faro.Tests` asserts kernel equivalence, heap/visited-set invariants, HNSW degree and reachability invariants, delete/compaction behaviour, concurrency stress, WAL crash prefixes and steady-state allocations. `tests/Faro.RecallTests` gates recall against Flat ground truth; `tests/Faro.VectorData.Tests` and `tests/Faro.Samples.Rag.Tests` exercise the connector and sample end to end. Allocation tests share the non-parallel `ZeroAllocation` collection and use a common harness that warms every path with the measurement parameters and forces a gen2 collection before measuring. BenchmarkDotNet suites in `benchmarks/Faro.Benchmarks` measure kernels, Flat/HNSW insert and Flat/HNSW search with and without quantization.
+`tests/Faro.Tests` asserts kernel equivalence, heap/visited-set invariants, HNSW degree and reachability invariants, delete/compaction behaviour, concurrency stress, WAL crash prefixes and steady-state allocations. `tests/Faro.RecallTests` gates recall against Flat ground truth; `tests/Faro.VectorData.Tests` and `tests/Faro.Samples.Rag.Tests` exercise the connector and sample end to end, and `tests/Faro.VectorData.ConformanceTests` runs Microsoft's VectorData conformance suite against the connector. Allocation tests share the non-parallel `ZeroAllocation` collection and use a common harness that warms every path with the measurement parameters and forces a gen2 collection before measuring. BenchmarkDotNet suites in `benchmarks/Faro.Benchmarks` measure kernels, Flat/HNSW insert and Flat/HNSW search with and without quantization.
 
 ## References
 

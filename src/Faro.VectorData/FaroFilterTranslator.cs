@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Linq.Expressions;
 using System.Reflection;
 using Faro.Payload;
@@ -13,15 +14,20 @@ namespace Faro.VectorData;
 /// retrieval into an immutable Faro filter.
 /// </summary>
 /// <remarks>
-/// Supported: <c>&amp;&amp;</c>, <c>||</c>, <c>!</c>, equality/inequality on keyword, bool and
-/// numeric fields, numeric ranges (<c>&gt;</c>, <c>&gt;=</c>, <c>&lt;</c>, <c>&lt;=</c>), a bare
-/// bool field, and <c>Contains</c> for tags/keyword fields in either direction. Captured variables
-/// and constants are inlined by the abstractions' preprocessing visitor before translation.
-/// Everything else throws <see cref="NotSupportedException"/> rather than being silently ignored.
+/// Supported: <c>&amp;&amp;</c>, <c>||</c>, <c>!</c>, equality/inequality on keyword (string, Guid),
+/// bool and numeric (numbers, dates and times) fields, ranges on numeric fields, a bare bool field,
+/// <c>Contains</c> for tags/keyword fields in either direction (also over an inline or captured
+/// array of numbers), and <c>tags.Any(t =&gt; values.Contains(t))</c>. Comparing a non-nullable
+/// value-type field with <see langword="null"/> is constant. Captured variables and constants are
+/// inlined by the abstractions' preprocessing visitor before translation. Everything else, including
+/// comparisons of nullable fields with <see langword="null"/>, throws
+/// <see cref="NotSupportedException"/> rather than being silently ignored.
 /// </remarks>
 internal sealed class FaroFilterTranslator<TRecord> : FilterTranslatorBase
     where TRecord : class
 {
+    private static readonly FaroFilter None = FaroFilter.Not(FaroFilter.All);
+
     private readonly IReadOnlyDictionary<string, FieldKind> _fields;
     private readonly string _collectionName;
 
@@ -67,68 +73,81 @@ internal sealed class FaroFilterTranslator<TRecord> : FilterTranslatorBase
             case MethodCallExpression call when call.Method.Name == "Contains":
                 return TranslateContains(call);
 
+            case MethodCallExpression call when call.Method.Name == "Any" && call.Method.DeclaringType == typeof(Enumerable):
+                return TranslateAny(call);
+
             case MethodCallExpression call when call.Method.Name == "Equals" && call.Method.DeclaringType == typeof(string):
                 return TranslateStringEquals(call);
 
-            case MemberExpression member when member.Type == typeof(bool):
-                (string flagField, FieldKind flagKind) = BindField(member);
-                if (flagKind != FieldKind.Bool)
-                {
-                    throw Unsupported($"boolean comparison on field '{flagField}' of kind {flagKind}");
-                }
-
-                return FaroFilter.Eq(flagField, true);
-
             case ConstantExpression constant when constant.Value is bool truth:
-                return truth ? FaroFilter.All : FaroFilter.Not(FaroFilter.All);
+                return truth ? FaroFilter.All : None;
 
             default:
+                // A bare bool field: r => r.Flag, or r => (bool)r["Flag"] for dynamic records.
+                if (TryBindField(expression, out BoundField flag))
+                {
+                    if (flag.Kind != FieldKind.Bool)
+                    {
+                        throw Unsupported($"boolean comparison on field '{flag.Name}' of kind {flag.Kind}");
+                    }
+
+                    return FaroFilter.Eq(flag.Name, true);
+                }
+
                 throw Unsupported($"expression '{expression}'");
         }
     }
 
     private FaroFilter TranslateEquality(BinaryExpression comparison)
     {
-        if (TryBindField(comparison.Left, out string? leftField, out FieldKind leftKind))
+        bool negate = comparison.NodeType == ExpressionType.NotEqual;
+        if (TryBindField(comparison.Left, out BoundField left))
         {
-            return Equality(leftField!, leftKind, EvaluateValue(comparison.Right), comparison.NodeType == ExpressionType.NotEqual);
+            return Equality(left, EvaluateValue(comparison.Right), negate);
         }
 
-        if (TryBindField(comparison.Right, out string? rightField, out FieldKind rightKind))
+        if (TryBindField(comparison.Right, out BoundField right))
         {
-            return Equality(rightField!, rightKind, EvaluateValue(comparison.Left), comparison.NodeType == ExpressionType.NotEqual);
+            return Equality(right, EvaluateValue(comparison.Left), negate);
         }
 
-        object? left;
-        object? right;
+        object? leftValue;
+        object? rightValue;
         try
         {
-            left = EvaluateValue(comparison.Left);
-            right = EvaluateValue(comparison.Right);
+            leftValue = EvaluateValue(comparison.Left);
+            rightValue = EvaluateValue(comparison.Right);
         }
         catch (NotSupportedException)
         {
             throw Unsupported($"equality '{comparison}'");
         }
 
-        bool same = Equals(left, right);
-        if (comparison.NodeType == ExpressionType.NotEqual)
-        {
-            same = !same;
-        }
-
-        return same ? FaroFilter.All : FaroFilter.Not(FaroFilter.All);
+        bool same = Equals(leftValue, rightValue);
+        return same != negate ? FaroFilter.All : None;
     }
 
-    private static FaroFilter Equality(string field, FieldKind kind, object? value, bool negate)
+    private FaroFilter Equality(BoundField field, object? value, bool negate)
     {
-        FaroFilter result = kind switch
+        if (value is null)
         {
-            FieldKind.Keyword or FieldKind.Text => FaroFilter.Eq(field, RequireString(field, value)),
-            FieldKind.Bool => FaroFilter.Eq(field, RequireBool(field, value)),
-            FieldKind.Numeric => FaroFilter.Eq(field, RequireNumber(field, value)),
-            FieldKind.Tag => FaroFilter.Eq(field, RequireString(field, value)),
-            _ => throw new NotSupportedException($"Faro cannot compare field '{field}' for equality"),
+            // A non-nullable value-type field is never null; nullable fields are indexed without a
+            // null marker, so null comparisons on them cannot be evaluated.
+            if (field.Property.Type.IsValueType && Nullable.GetUnderlyingType(field.Property.Type) is null)
+            {
+                return negate ? FaroFilter.All : None;
+            }
+
+            throw Unsupported($"comparing field '{field.Name}' with null");
+        }
+
+        FaroFilter result = field.Kind switch
+        {
+            FieldKind.Keyword or FieldKind.Text => FaroFilter.Eq(field.Name, RequireKeyword(field, value)),
+            FieldKind.Bool => FaroFilter.Eq(field.Name, RequireBool(field, value)),
+            FieldKind.Numeric => FaroFilter.Eq(field.Name, RequireNumber(field, value)),
+            FieldKind.Tag => FaroFilter.Eq(field.Name, RequireString(field, value)),
+            _ => throw Unsupported($"equality on field '{field.Name}'"),
         };
 
         return negate ? FaroFilter.Not(result) : result;
@@ -136,19 +155,39 @@ internal sealed class FaroFilterTranslator<TRecord> : FilterTranslatorBase
 
     private FaroFilter TranslateRange(BinaryExpression comparison)
     {
-        if (!TryBindField(comparison.Left, out string? field, out FieldKind kind) || kind != FieldKind.Numeric)
+        ExpressionType operation = comparison.NodeType;
+        Expression valueExpression = comparison.Right;
+        if (!TryBindField(comparison.Left, out BoundField field))
         {
-            throw Unsupported($"range comparison on field '{field ?? "<unbound>"}' (only numeric fields support ranges)");
+            if (!TryBindField(comparison.Right, out field))
+            {
+                throw Unsupported($"range comparison '{comparison}'");
+            }
+
+            // 5 < r.Value is r.Value > 5.
+            valueExpression = comparison.Left;
+            operation = operation switch
+            {
+                ExpressionType.GreaterThan => ExpressionType.LessThan,
+                ExpressionType.GreaterThanOrEqual => ExpressionType.LessThanOrEqual,
+                ExpressionType.LessThan => ExpressionType.GreaterThan,
+                _ => ExpressionType.GreaterThanOrEqual,
+            };
         }
 
-        double value = RequireNumber(field!, EvaluateValue(comparison.Right));
-        return comparison.NodeType switch
+        if (field.Kind != FieldKind.Numeric)
         {
-            ExpressionType.GreaterThan => FaroFilter.Gt(field!, value),
-            ExpressionType.GreaterThanOrEqual => FaroFilter.Ge(field!, value),
-            ExpressionType.LessThan => FaroFilter.Lt(field!, value),
-            ExpressionType.LessThanOrEqual => FaroFilter.Le(field!, value),
-            _ => throw Unsupported($"range operator '{comparison.NodeType}'"),
+            throw Unsupported($"range comparison on field '{field.Name}' (only numeric fields support ranges)");
+        }
+
+        double value = RequireNumber(field, EvaluateValue(valueExpression));
+        return operation switch
+        {
+            ExpressionType.GreaterThan => FaroFilter.Gt(field.Name, value),
+            ExpressionType.GreaterThanOrEqual => FaroFilter.Ge(field.Name, value),
+            ExpressionType.LessThan => FaroFilter.Lt(field.Name, value),
+            ExpressionType.LessThanOrEqual => FaroFilter.Le(field.Name, value),
+            _ => throw Unsupported($"range operator '{operation}'"),
         };
     }
 
@@ -159,45 +198,95 @@ internal sealed class FaroFilterTranslator<TRecord> : FilterTranslatorBase
             throw Unsupported($"Contains call '{call}'");
         }
 
-        if (TryBindField(source!, out string? sourceField, out FieldKind sourceKind) &&
-            sourceKind is FieldKind.Tag or FieldKind.Keyword)
+        // r.Tags.Contains("x")
+        if (TryBindField(source, out BoundField sourceField) && sourceField.Kind is FieldKind.Tag or FieldKind.Keyword)
         {
-            return FaroFilter.Eq(sourceField!, RequireString(sourceField!, EvaluateValue(item!)));
+            return FaroFilter.Eq(sourceField.Name, RequireString(sourceField, EvaluateValue(item)));
         }
 
-        if (TryBindField(item!, out string? itemField, out _) && EvaluateStringCollection(source!) is string[] values)
+        // new[] { "a", "b" }.Contains(r.Name)
+        if (TryBindField(item, out BoundField itemField) && TryEvaluateCollection(source, out IEnumerable values))
         {
-            return FaroFilter.In(itemField!, values);
+            return AnyOf(itemField, values);
         }
 
         throw Unsupported($"Contains call '{call}'");
     }
 
+    /// <summary>r.Tags.Any(t =&gt; values.Contains(t)): the tags field holds any of the values.</summary>
+    private FaroFilter TranslateAny(MethodCallExpression call)
+    {
+        if (call.Arguments.Count == 2 &&
+            TryBindField(call.Arguments[0], out BoundField field) &&
+            field.Kind == FieldKind.Tag &&
+            call.Arguments[1] is LambdaExpression { Parameters: [ParameterExpression parameter] } lambda &&
+            lambda.Body is MethodCallExpression body &&
+            TryMatchContains(body, out Expression? source, out Expression? item) &&
+            StripConvert(item) == parameter &&
+            TryEvaluateCollection(source, out IEnumerable values))
+        {
+            return AnyOf(field, values);
+        }
+
+        throw Unsupported($"Any call '{call}'");
+    }
+
+    private FaroFilter AnyOf(BoundField field, IEnumerable values)
+    {
+        if (field.Kind is FieldKind.Keyword or FieldKind.Tag)
+        {
+            var strings = new List<string>();
+            foreach (object? value in values)
+            {
+                if (value is not null)
+                {
+                    strings.Add(RequireKeyword(field, value));
+                }
+            }
+
+            return strings.Count == 0 ? None : FaroFilter.In(field.Name, strings.ToArray());
+        }
+
+        FaroFilter? result = null;
+        foreach (object? value in values)
+        {
+            if (value is null)
+            {
+                continue;
+            }
+
+            FaroFilter equality = Equality(field, value, negate: false);
+            result = result is null ? equality : FaroFilter.Or(result, equality);
+        }
+
+        return result ?? None;
+    }
+
     private FaroFilter TranslateStringEquals(MethodCallExpression call)
     {
-        if (call.Object is not null && TryBindField(call.Object, out string? instanceField, out FieldKind instanceKind) &&
+        if (call.Object is not null && TryBindField(call.Object, out BoundField instanceField) &&
             call.Arguments.Count == 1)
         {
-            return Equality(instanceField!, instanceKind, EvaluateValue(call.Arguments[0]), false);
+            return Equality(instanceField, EvaluateValue(call.Arguments[0]), false);
         }
 
         if (call.Object is null && call.Arguments.Count == 2)
         {
-            if (TryBindField(call.Arguments[0], out string? firstField, out FieldKind firstKind))
+            if (TryBindField(call.Arguments[0], out BoundField firstField))
             {
-                return Equality(firstField!, firstKind, EvaluateValue(call.Arguments[1]), false);
+                return Equality(firstField, EvaluateValue(call.Arguments[1]), false);
             }
 
-            if (TryBindField(call.Arguments[1], out string? secondField, out FieldKind secondKind))
+            if (TryBindField(call.Arguments[1], out BoundField secondField))
             {
-                return Equality(secondField!, secondKind, EvaluateValue(call.Arguments[0]), false);
+                return Equality(secondField, EvaluateValue(call.Arguments[0]), false);
             }
         }
 
         throw Unsupported($"string.Equals call '{call}'");
     }
 
-    private (string Field, FieldKind Kind) BindField(Expression expression)
+    private BoundField BindField(Expression expression)
     {
         Expression stripped = StripConvert(expression);
         if (!TryBindProperty(stripped, out PropertyModel? property))
@@ -211,20 +300,19 @@ internal sealed class FaroFilterTranslator<TRecord> : FilterTranslatorBase
             throw Unsupported($"field '{field}' is not indexed in collection '{_collectionName}'");
         }
 
-        return (field, kind);
+        return new BoundField(field, kind, property);
     }
 
-    private bool TryBindField(Expression expression, out string? field, out FieldKind kind)
+    private bool TryBindField(Expression expression, out BoundField field)
     {
         try
         {
-            (field, kind) = BindField(expression);
+            field = BindField(expression);
             return true;
         }
         catch (NotSupportedException)
         {
-            field = null;
-            kind = default;
+            field = default;
             return false;
         }
     }
@@ -250,10 +338,10 @@ internal sealed class FaroFilterTranslator<TRecord> : FilterTranslatorBase
             case QueryParameterExpression parameter:
                 return parameter.Value;
             case NewArrayExpression array when array.NodeType == ExpressionType.NewArrayInit:
-                var values = new string[array.Expressions.Count];
+                var values = new object?[array.Expressions.Count];
                 for (int i = 0; i < values.Length; i++)
                 {
-                    values[i] = RequireString("array", EvaluateValue(array.Expressions[i]));
+                    values[i] = EvaluateValue(array.Expressions[i]);
                 }
 
                 return values;
@@ -266,38 +354,55 @@ internal sealed class FaroFilterTranslator<TRecord> : FilterTranslatorBase
         }
     }
 
-    private static string[]? EvaluateStringCollection(Expression expression)
+    private static bool TryEvaluateCollection(Expression expression, out IEnumerable values)
     {
-        object? value = EvaluateValue(expression);
-        if (value is string[] array)
+        try
         {
-            return array;
+            if (EvaluateValue(expression) is IEnumerable enumerable and not string)
+            {
+                values = enumerable;
+                return true;
+            }
+        }
+        catch (NotSupportedException)
+        {
+            // Not a constant collection.
         }
 
-        if (value is IEnumerable<string> values)
-        {
-            return values.ToArray();
-        }
-
-        return null;
+        values = Array.Empty<object>();
+        return false;
     }
 
-    private static string RequireString(string field, object? value) =>
-        value as string ?? throw new NotSupportedException($"field '{field}' requires a string value");
-
-    private static bool RequireBool(string field, object? value) =>
-        value is bool flag ? flag : throw new NotSupportedException($"field '{field}' requires a bool value");
-
-    private static double RequireNumber(string field, object? value)
+    private string RequireKeyword(BoundField field, object value)
     {
-        if (value is null || !FaroModelBuilder.IsNumeric(value.GetType()))
+        // Strings, and values of the property's own type (Guid fields, int/long/Guid keys).
+        Type propertyType = Nullable.GetUnderlyingType(field.Property.Type) ?? field.Property.Type;
+        if (value is string || value.GetType() == propertyType)
         {
-            throw new NotSupportedException($"field '{field}' requires a numeric value");
+            return FaroVectorDataMapping.ToKeyword(value);
         }
 
-        return FaroVectorDataMapping.AsNumber(value);
+        throw Unsupported($"a {value.GetType().Name} value for keyword field '{field.Name}'");
+    }
+
+    private string RequireString(BoundField field, object? value) =>
+        value as string ?? throw Unsupported($"a non-string value for field '{field.Name}'");
+
+    private bool RequireBool(BoundField field, object value) =>
+        value is bool flag ? flag : throw Unsupported($"a non-bool value for bool field '{field.Name}'");
+
+    private double RequireNumber(BoundField field, object? value)
+    {
+        if (value is null || !FaroVectorDataMapping.IsNumericLike(value.GetType()))
+        {
+            throw Unsupported($"a non-numeric value for numeric field '{field.Name}'");
+        }
+
+        return FaroVectorDataMapping.ToNumber(value);
     }
 
     private NotSupportedException Unsupported(string detail) =>
         new($"Faro filter translation does not support {detail} in collection '{_collectionName}'");
+
+    private readonly record struct BoundField(string Name, FieldKind Kind, PropertyModel Property);
 }

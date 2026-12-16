@@ -14,7 +14,8 @@ public sealed class CrudAndSearchTests
         await collection.UpsertAsync(
             Fixtures.Article("one", "acme", 2020, true, ["ai"], "hnsw vectors", [1, 0, 0, 0]));
 
-        Article? loaded = await collection.GetAsync("one");
+        // RecordRetrievalOptions.IncludeVectors defaults to false, so the vector is asked for.
+        Article? loaded = await collection.GetAsync("one", new RecordRetrievalOptions { IncludeVectors = true });
         Assert.NotNull(loaded);
         Assert.Equal("acme", loaded.Tenant);
         Assert.Equal(2020, loaded.Year);
@@ -117,7 +118,9 @@ public sealed class CrudAndSearchTests
         var collection = store.GetCollection<string, Article>("articles");
 
         Assert.Equal("articles", collection.Name);
-        Assert.True(await store.CollectionExistsAsync("articles"));
+
+        // Getting a collection object does not create the collection (abstractions contract).
+        Assert.False(await store.CollectionExistsAsync("articles"));
         await collection.EnsureCollectionExistsAsync();
         Assert.True(await store.CollectionExistsAsync("articles"));
         Assert.Contains("articles", await ListAsync(store.ListCollectionNamesAsync()));

@@ -13,51 +13,60 @@ namespace Faro.VectorData;
 /// A <see cref="VectorStoreCollection{TKey,TRecord}"/> backed by a Faro collection, including
 /// <see cref="IKeywordHybridSearchable{TRecord}"/> for vector + BM25 retrieval.
 /// </summary>
+/// <remarks>
+/// Getting a collection object does not create the collection: <see cref="EnsureCollectionExistsAsync"/>
+/// or the first upsert does. Reads of a collection that does not exist return no records. Typed and
+/// dynamic collection objects with the same schema share the same stored records.
+/// </remarks>
 public sealed class FaroVectorStoreCollection<TKey, TRecord> :
     VectorStoreCollection<TKey, TRecord>, IKeywordHybridSearchable<TRecord>
     where TKey : notnull
     where TRecord : class
 {
     private readonly FaroVectorStore _store;
+    private readonly string _name;
     private readonly CollectionModel _model;
     private readonly KeyPropertyModel _keyProperty;
     private readonly VectorPropertyModel _vectorProperty;
     private readonly DataPropertyModel? _textProperty;
+    private readonly FaroRecordMapper _mapper;
     private readonly IReadOnlyDictionary<string, FieldKind> _fields;
     private readonly Distance _distance;
     private readonly string _distanceFunction;
-    private readonly CollectionOptions<TRecord> _faroOptions;
+    private readonly CollectionOptions<FaroStoredRecord> _faroOptions;
 
-    private IFaroKeyedCollection<TKey, TRecord> _collection;
+    private IFaroKeyedCollection<TKey>? _collection;
     private bool _deleted;
 
     internal FaroVectorStoreCollection(
         FaroVectorStore store,
-        FaroDb db,
         string name,
         CollectionModel model,
-        IPayloadSerializer<TRecord> serializer,
+        FaroRecordMapper mapper,
+        IPayloadSerializer<FaroStoredRecord> serializer,
         FaroVectorStoreOptions options)
     {
         _store = store;
+        _name = name;
         _model = model;
+        _mapper = mapper;
         _keyProperty = model.KeyProperty;
         _vectorProperty = model.VectorProperty;
         _textProperty = model.DataProperties.FirstOrDefault(property => property.IsFullTextIndexed);
 
         _distanceFunction = string.IsNullOrWhiteSpace(_vectorProperty.DistanceFunction)
-            ? FaroVectorDataMapping.DefaultDistanceFunction(options.Index?.Distance ?? Distance.Cosine)
+            ? FaroVectorDataMapping.DefaultDistanceFunction(options.Index?.Distance ?? Distance.Cosine, name)
             : _vectorProperty.DistanceFunction!;
         FaroVectorDataMapping.ValidateIndexKind(_vectorProperty.IndexKind, name);
         _distance = FaroVectorDataMapping.ToDistance(_distanceFunction, name);
 
-        PayloadSchema<TRecord> schema = FaroSchemaFactory.Create<TRecord>(model, name);
+        PayloadSchema<FaroStoredRecord> schema = FaroSchemaFactory.Create(model, name);
         _fields = schema.FieldNames.ToDictionary(
             field => field,
             schema.KindOf,
             StringComparer.Ordinal);
 
-        _faroOptions = new CollectionOptions<TRecord>
+        _faroOptions = new CollectionOptions<FaroStoredRecord>
         {
             Dimensions = _vectorProperty.Dimensions,
             Distance = _distance,
@@ -67,30 +76,24 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
             Serializer = serializer,
             DefaultEfSearch = options.DefaultEfSearch,
         };
-
-        _collection = OpenCollection(db, name);
     }
 
     /// <inheritdoc />
-    public override string Name => _collection.Name;
+    public override string Name => _name;
 
     /// <inheritdoc />
     public override Task<bool> CollectionExistsAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult(!_deleted && _store.Database.CollectionNames.Contains(Name));
+        return Task.FromResult(_store.Database.CollectionNames.Contains(_name));
     }
 
     /// <inheritdoc />
     public override Task EnsureCollectionExistsAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_deleted)
-        {
-            _collection = OpenCollection(_store.Database, Name);
-            _deleted = false;
-        }
-
+        _deleted = false;
+        _ = RequireCollection();
         return Task.CompletedTask;
     }
 
@@ -98,7 +101,8 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
     public override Task EnsureCollectionDeletedAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        _store.Database.DeleteCollection(Name);
+        _store.Database.DeleteCollection(_name);
+        _collection = null;
         _deleted = true;
         return Task.CompletedTask;
     }
@@ -107,15 +111,16 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
     public override Task<TRecord?> GetAsync(
         TKey key, RecordRetrievalOptions? options = null, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(key);
         cancellationToken.ThrowIfCancellationRequested();
-        ThrowIfDeleted();
-        if (!_collection.TryGet(key, out TRecord? record) || record is null)
+        bool includeVectors = IncludeVectors(options?.IncludeVectors ?? false);
+        IFaroKeyedCollection<TKey>? collection = TryGetCollection();
+        if (collection is null || !collection.TryGet(key, out FaroStoredRecord? stored) || stored is null)
         {
             return Task.FromResult<TRecord?>(null);
         }
 
-        StripVectors(record, options?.IncludeVectors ?? true);
-        return Task.FromResult<TRecord?>(record);
+        return Task.FromResult<TRecord?>(_mapper.ToRecord<TRecord>(stored, includeVectors));
     }
 
     /// <inheritdoc />
@@ -125,18 +130,25 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
         FilteredRecordRetrievalOptions<TRecord>? options = null,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(filter);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(top);
         if (options?.Skip is < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(options), "Skip must not be negative.");
         }
 
-        ThrowIfDeleted();
+        bool includeVectors = IncludeVectors(options?.IncludeVectors ?? false);
         FaroFilter faroFilter = Translate(filter);
         int skip = options?.Skip ?? 0;
         cancellationToken.ThrowIfCancellationRequested();
-        var rows = new List<(TKey Key, TRecord Record)>(
-            _collection.GetByFilter(faroFilter, options?.OrderBy is not null ? int.MaxValue : AddSkip(top, skip)));
+        IFaroKeyedCollection<TKey>? collection = TryGetCollection();
+        if (collection is null)
+        {
+            return ToAsyncEnumerable(Enumerable.Empty<TRecord>(), cancellationToken);
+        }
+
+        var rows = new List<(TKey Key, FaroStoredRecord Record)>(
+            collection.GetByFilter(faroFilter, options?.OrderBy is not null ? int.MaxValue : AddSkip(top, skip)));
 
         if (options?.OrderBy is { } orderBy)
         {
@@ -144,20 +156,16 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
         }
 
         return ToAsyncEnumerable(
-            rows.Skip(skip).Take(top).Select(row =>
-            {
-                StripVectors(row.Record, options?.IncludeVectors ?? true);
-                return row.Record;
-            }),
+            rows.Skip(skip).Take(top).Select(row => _mapper.ToRecord<TRecord>(row.Record, includeVectors)),
             cancellationToken);
     }
 
     /// <inheritdoc />
     public override Task DeleteAsync(TKey key, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(key);
         cancellationToken.ThrowIfCancellationRequested();
-        ThrowIfDeleted();
-        _collection.Delete(key);
+        TryGetCollection()?.Delete(key);
         return Task.CompletedTask;
     }
 
@@ -166,11 +174,10 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
     {
         ArgumentNullException.ThrowIfNull(record);
         cancellationToken.ThrowIfCancellationRequested();
-        ThrowIfDeleted();
 
-        TKey key = ReadKey(record);
-        float[] vector = await ReadVectorAsync(record, cancellationToken).ConfigureAwait(false);
-        _collection.Upsert(key, vector, record);
+        (TKey key, float[] vector, FaroStoredRecord stored) =
+            await PrepareAsync(record, cancellationToken).ConfigureAwait(false);
+        RequireCollection().Upsert(key, vector, stored);
     }
 
     /// <inheritdoc />
@@ -179,23 +186,26 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
     {
         ArgumentNullException.ThrowIfNull(records);
         cancellationToken.ThrowIfCancellationRequested();
-        ThrowIfDeleted();
 
-        var prepared = new List<(TKey Key, float[] Vector, TRecord Record)>();
+        var prepared = new List<(TKey Key, float[] Vector, FaroStoredRecord Record)>();
         foreach (TRecord record in records)
         {
             if (record is null)
             {
                 throw new VectorStoreException("a batch cannot contain null records")
                 {
-                    CollectionName = Name,
+                    VectorStoreSystemName = "faro",
+                    CollectionName = _name,
                 };
             }
 
-            prepared.Add((ReadKey(record), await ReadVectorAsync(record, cancellationToken).ConfigureAwait(false), record));
+            prepared.Add(await PrepareAsync(record, cancellationToken).ConfigureAwait(false));
         }
 
-        _collection.UpsertBatch(prepared);
+        if (prepared.Count > 0)
+        {
+            RequireCollection().UpsertBatch(prepared);
+        }
     }
 
     /// <inheritdoc />
@@ -223,7 +233,7 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
             {
                 VectorStoreSystemName = "faro",
                 VectorStoreName = _store.Database.Path ?? "in-memory",
-                CollectionName = Name,
+                CollectionName = _name,
             };
         }
 
@@ -248,19 +258,25 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        ThrowIfDeleted();
 
         VectorPropertyModel vectorProperty = _model.GetVectorPropertyOrSingle(
             options ?? new VectorSearchOptions<TRecord>());
         EnsureKnownVectorProperty(vectorProperty);
+        bool includeVectors = IncludeVectors(options?.IncludeVectors ?? false);
 
-        float[] vector = await FaroVectorConverter.ToVectorAsync(
-            searchValue, vectorProperty, Name, cancellationToken).ConfigureAwait(false);
+        float[] vector = await FaroVectorConverter.ToSearchVectorAsync(
+            searchValue, vectorProperty, _name, cancellationToken).ConfigureAwait(false);
         FaroFilter filter = options?.Filter is null ? FaroFilter.All : Translate(options.Filter);
-        SearchHit<TKey>[] hits = _collection.Search(vector, AddSkip(top, options?.Skip ?? 0), filter);
+        IFaroKeyedCollection<TKey>? collection = TryGetCollection();
+        if (collection is null)
+        {
+            yield break;
+        }
+
+        SearchHit<TKey>[] hits = collection.Search(vector, AddSkip(top, options?.Skip ?? 0), filter);
 
         foreach (VectorSearchResult<TRecord> result in Materialize(
-                     hits, options?.ScoreThreshold, options?.Skip ?? 0, top, options?.IncludeVectors ?? true,
+                     collection, hits, options?.ScoreThreshold, options?.Skip ?? 0, top, includeVectors,
                      FaroVectorDataMapping.HigherIsBetter(_distanceFunction, _distance)))
         {
             yield return result;
@@ -287,10 +303,9 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        ThrowIfDeleted();
         if (_textProperty is null)
         {
-            throw FaroVectorDataMapping.Unsupported(Name, "hybrid search without a full-text indexed field");
+            throw FaroVectorDataMapping.Unsupported(_name, "hybrid search without a full-text indexed field");
         }
 
         if (options?.AdditionalProperty is { } textSelector)
@@ -298,28 +313,36 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
             DataPropertyModel selected = _model.GetFullTextDataPropertyOrSingle(textSelector);
             if (!selected.IsFullTextIndexed || FaroVectorDataMapping.FieldName(selected) != FaroVectorDataMapping.FieldName(_textProperty))
             {
-                throw FaroVectorDataMapping.Unsupported(Name, "a full-text property other than the schema's full-text field");
+                throw FaroVectorDataMapping.Unsupported(_name, "a full-text property other than the schema's full-text field");
             }
         }
 
         VectorPropertyModel vectorProperty = _model.GetVectorPropertyOrSingle(
             new VectorSearchOptions<TRecord> { VectorProperty = options?.VectorProperty });
         EnsureKnownVectorProperty(vectorProperty);
+        bool includeVectors = IncludeVectors(options?.IncludeVectors ?? false);
 
-        float[] vector = await FaroVectorConverter.ToVectorAsync(
-            searchValue, vectorProperty, Name, cancellationToken).ConfigureAwait(false);
+        float[] vector = await FaroVectorConverter.ToSearchVectorAsync(
+            searchValue, vectorProperty, _name, cancellationToken).ConfigureAwait(false);
         FaroFilter filter = options?.Filter is null ? FaroFilter.All : Translate(options.Filter);
+        IFaroKeyedCollection<TKey>? collection = TryGetCollection();
+        if (collection is null)
+        {
+            yield break;
+        }
+
         string text = string.Join(' ', keywords);
-        HybridHit<TKey>[] hits = _collection.HybridSearch(vector, text, AddSkip(top, options?.Skip ?? 0), filter: filter);
+        HybridHit<TKey>[] hits = collection.HybridSearch(vector, text, AddSkip(top, options?.Skip ?? 0), filter);
 
         foreach (VectorSearchResult<TRecord> result in MaterializeHybrid(
-                     hits, options?.ScoreThreshold, options?.Skip ?? 0, top, options?.IncludeVectors ?? true))
+                     collection, hits, options?.ScoreThreshold, options?.Skip ?? 0, top, includeVectors))
         {
             yield return result;
         }
     }
 
     private IEnumerable<VectorSearchResult<TRecord>> Materialize(
+        IFaroKeyedCollection<TKey> collection,
         SearchHit<TKey>[] hits,
         double? threshold,
         int skip,
@@ -341,7 +364,7 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
                 continue;
             }
 
-            if (!TryMaterialize(hit.Key, includeVectors, out TRecord? record))
+            if (!TryMaterialize(collection, hit.Key, includeVectors, out TRecord? record))
             {
                 continue;
             }
@@ -355,6 +378,7 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
     }
 
     private IEnumerable<VectorSearchResult<TRecord>> MaterializeHybrid(
+        IFaroKeyedCollection<TKey> collection,
         HybridHit<TKey>[] hits,
         double? threshold,
         int skip,
@@ -374,7 +398,7 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
                 continue;
             }
 
-            if (!TryMaterialize(hit.Key, includeVectors, out TRecord? record))
+            if (!TryMaterialize(collection, hit.Key, includeVectors, out TRecord? record))
             {
                 continue;
             }
@@ -387,26 +411,43 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
         }
     }
 
-    private bool TryMaterialize(TKey key, bool includeVectors, out TRecord? record)
+    private bool TryMaterialize(IFaroKeyedCollection<TKey> collection, TKey key, bool includeVectors, out TRecord? record)
     {
-        if (!_collection.TryGet(key, out record) || record is null)
+        if (!collection.TryGet(key, out FaroStoredRecord? stored) || stored is null)
         {
             record = null;
             return false;
         }
 
-        StripVectors(record, includeVectors);
+        record = _mapper.ToRecord<TRecord>(stored, includeVectors);
         return true;
+    }
+
+    private async ValueTask<(TKey Key, float[] Vector, FaroStoredRecord Record)> PrepareAsync(
+        TRecord record, CancellationToken cancellationToken)
+    {
+        TKey key = ReadKey(record);
+        float[] vector = await FaroVectorConverter.ToStorageVectorAsync(
+            _vectorProperty.GetValueAsObject(record), _vectorProperty, _name, cancellationToken).ConfigureAwait(false);
+        FaroStoredRecord stored = _mapper.ToStored(record, [(float[])vector.Clone()]);
+        return (key, vector, stored);
     }
 
     private TKey ReadKey(TRecord record)
     {
         object? value = _keyProperty.GetValueAsObject(record);
-        if (value is not TKey key || key is null)
+        if (_keyProperty.IsAutoGenerated && value is Guid guid && guid == Guid.Empty)
+        {
+            value = Guid.NewGuid();
+            _keyProperty.SetValueAsObject(record, value);
+        }
+
+        if (value is not TKey key)
         {
             throw new VectorStoreException($"record key property '{_keyProperty.ModelName}' is missing or has the wrong type")
             {
-                CollectionName = Name,
+                VectorStoreSystemName = "faro",
+                CollectionName = _name,
                 OperationName = "Upsert",
             };
         }
@@ -414,55 +455,28 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
         return key;
     }
 
-    private ValueTask<float[]> ReadVectorAsync(TRecord record, CancellationToken cancellationToken) =>
-        FaroVectorConverter.ToVectorAsync(
-            _vectorProperty.GetValueAsObject(record), _vectorProperty, Name, cancellationToken);
+    private bool IncludeVectors(bool requested)
+    {
+        if (requested && _model.EmbeddingGenerationRequired)
+        {
+            throw new NotSupportedException(VectorDataStrings.IncludeVectorsNotSupportedWithEmbeddingGeneration);
+        }
+
+        return requested;
+    }
 
     private FaroFilter Translate(Expression<Func<TRecord, bool>> filter) =>
-        new FaroFilterTranslator<TRecord>(_fields, Name).Translate(filter, _model);
+        new FaroFilterTranslator<TRecord>(_fields, _name).Translate(filter, _model);
 
     private void EnsureKnownVectorProperty(VectorPropertyModel property)
     {
         if (!ReferenceEquals(property, _vectorProperty) && property.ModelName != _vectorProperty.ModelName)
         {
-            throw FaroVectorDataMapping.Unsupported(Name, $"vector property '{property.ModelName}'");
+            throw FaroVectorDataMapping.Unsupported(_name, $"vector property '{property.ModelName}'");
         }
     }
 
-    private void StripVectors(TRecord record, bool includeVectors)
-    {
-        if (includeVectors)
-        {
-            return;
-        }
-
-        // ProviderServices normalizes the vector model Type to the embedding shape
-        // (ReadOnlyMemory<float>) while the accessor targets the CLR property type (for example
-        // float[]). Try the supported empty shapes in order so POCOs and dynamic records both work.
-        object?[] candidates =
-        [
-            Array.Empty<float>(),
-            default(ReadOnlyMemory<float>),
-            default(Memory<float>),
-            null,
-        ];
-        foreach (object? candidate in candidates)
-        {
-            try
-            {
-                _vectorProperty.SetValueAsObject(record, candidate);
-                return;
-            }
-            catch (ArgumentException)
-            {
-                // Try the next supported vector shape.
-            }
-        }
-
-        throw FaroVectorDataMapping.Unsupported(Name, $"clearing vector property '{_vectorProperty.ModelName}'");
-    }
-
-    private void SortRows(List<(TKey Key, TRecord Record)> rows, IReadOnlyList<FilteredRecordRetrievalOptions<TRecord>.OrderByDefinition.SortInfo> sortings)
+    private void SortRows(List<(TKey Key, FaroStoredRecord Record)> rows, IReadOnlyList<FilteredRecordRetrievalOptions<TRecord>.OrderByDefinition.SortInfo> sortings)
     {
         if (sortings.Count == 0)
         {
@@ -470,15 +484,15 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
         }
 
         var keys = sortings
-            .Select(sort => (Property: _model.GetDataOrKeyProperty(sort.PropertySelector), sort.Ascending))
+            .Select(sort => (Field: FaroVectorDataMapping.FieldName(_model.GetDataOrKeyProperty(sort.PropertySelector)), sort.Ascending))
             .ToArray();
 
         rows.Sort((left, right) =>
         {
-            foreach ((PropertyModel property, bool ascending) in keys)
+            foreach ((string field, bool ascending) in keys)
             {
-                object? a = property.GetValueAsObject(left.Record);
-                object? b = property.GetValueAsObject(right.Record);
+                object? a = left.Record.Get(field);
+                object? b = right.Record.Get(field);
                 int comparison = a is null ? (b is null ? 0 : -1) : b is null ? 1 : Comparer<object>.Default.Compare(a, b);
                 if (comparison != 0)
                 {
@@ -490,30 +504,80 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
         });
     }
 
-    private IFaroKeyedCollection<TKey, TRecord> OpenCollection(FaroDb db, string name)
+    private IFaroKeyedCollection<TKey>? TryGetCollection() => Resolve(create: false);
+
+    private IFaroKeyedCollection<TKey> RequireCollection() => Resolve(create: true)!;
+
+    /// <summary>
+    /// The Faro collection behind this object, opened on first use. A collection that does not
+    /// exist is created only when <paramref name="create"/> is set; after this object deleted it,
+    /// every operation but <see cref="EnsureCollectionExistsAsync"/> throws until it exists again.
+    /// </summary>
+    private IFaroKeyedCollection<TKey>? Resolve(bool create)
+    {
+        FaroDb db = _store.Database;
+        IFaroKeyedCollection<TKey>? current = _collection;
+        if (current is not null && current.IsCurrent(db))
+        {
+            return current;
+        }
+
+        if (!db.CollectionNames.Contains(_name))
+        {
+            if (_deleted)
+            {
+                throw new VectorStoreException($"collection '{_name}' has been deleted")
+                {
+                    VectorStoreSystemName = "faro",
+                    CollectionName = _name,
+                };
+            }
+
+            if (!create)
+            {
+                return null;
+            }
+        }
+
+        current = Open(db);
+        _collection = current;
+        _deleted = false;
+        return current;
+    }
+
+    private IFaroKeyedCollection<TKey> Open(FaroDb db)
     {
         try
         {
-            if (typeof(TKey) == typeof(object))
+            Type keyType = _keyProperty.Type;
+            if (keyType == typeof(string))
             {
-                return (IFaroKeyedCollection<TKey, TRecord>)(object)FaroDynamicKeyedCollection<TRecord>.Create(
-                    db, name, _faroOptions);
+                return new FaroKeyedCollection<TKey, string>(db.GetOrCreateCollection<string, FaroStoredRecord>(_name, _faroOptions));
             }
 
-            return new FaroKeyedCollection<TKey, TRecord>(db.GetOrCreateCollection<TKey, TRecord>(name, _faroOptions));
-        }
-        catch (NotSupportedException exception)
-        {
-            throw new VectorStoreException($"key type '{typeof(TKey)}' is not supported by Faro", exception)
+            if (keyType == typeof(int))
             {
-                CollectionName = name,
-            };
+                return new FaroKeyedCollection<TKey, int>(db.GetOrCreateCollection<int, FaroStoredRecord>(_name, _faroOptions));
+            }
+
+            if (keyType == typeof(long))
+            {
+                return new FaroKeyedCollection<TKey, long>(db.GetOrCreateCollection<long, FaroStoredRecord>(_name, _faroOptions));
+            }
+
+            if (keyType == typeof(Guid))
+            {
+                return new FaroKeyedCollection<TKey, Guid>(db.GetOrCreateCollection<Guid, FaroStoredRecord>(_name, _faroOptions));
+            }
+
+            throw FaroVectorDataMapping.Unsupported(_name, $"key type '{keyType}'");
         }
         catch (InvalidOperationException exception)
         {
             throw new VectorStoreException(exception.Message, exception)
             {
-                CollectionName = name,
+                VectorStoreSystemName = "faro",
+                CollectionName = _name,
             };
         }
     }
@@ -531,16 +595,5 @@ public sealed class FaroVectorStoreCollection<TKey, TRecord> :
         }
 
         await Task.CompletedTask.ConfigureAwait(false);
-    }
-
-    private void ThrowIfDeleted()
-    {
-        if (_deleted)
-        {
-            throw new VectorStoreException($"collection '{Name}' has been deleted")
-            {
-                CollectionName = Name,
-            };
-        }
     }
 }

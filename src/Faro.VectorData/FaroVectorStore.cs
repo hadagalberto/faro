@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using Faro.Payload;
 using Microsoft.Extensions.VectorData;
 using Microsoft.Extensions.VectorData.ProviderServices;
 
@@ -11,12 +12,11 @@ namespace Faro.VectorData;
 /// <remarks>
 /// Instances are thread-safe. The store owns the underlying <see cref="FaroDb"/> only when created
 /// from a path or through <see cref="InMemory(FaroVectorStoreOptions?, FaroOptions?)"/>; when given
-/// an existing database, disposing the store leaves that database open.
+/// an existing database, disposing the store leaves that database open. Collection objects are cheap:
+/// typed and dynamic objects for the same name and schema read and write the same records.
 /// </remarks>
 public sealed class FaroVectorStore : VectorStore
 {
-    private readonly object _gate = new();
-    private readonly Dictionary<string, object> _collections = new(StringComparer.Ordinal);
     private readonly FaroDb _db;
     private readonly bool _ownsDb;
     private readonly FaroVectorStoreOptions _options;
@@ -62,26 +62,13 @@ public sealed class FaroVectorStore : VectorStore
         string name, VectorStoreCollectionDefinition? definition = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        lock (_gate)
-        {
-            if (_collections.TryGetValue(name, out object? existing))
-            {
-                return existing as VectorStoreCollection<TKey, TRecord>
-                    ?? throw new VectorStoreException($"collection '{name}' is already open with a different schema")
-                    {
-                        VectorStoreSystemName = "faro",
-                        CollectionName = name,
-                    };
-            }
-
-            Faro.Payload.IPayloadSerializer<TRecord> serializer = ResolveSerializer<TRecord>(name);
-            CollectionModel model = BuildModel(
-                () => new FaroModelBuilder().Build(typeof(TRecord), typeof(TKey), definition, _options.EmbeddingGenerator),
-                name);
-            var collection = new FaroVectorStoreCollection<TKey, TRecord>(this, _db, name, model, serializer, _options);
-            _collections.Add(name, collection);
-            return collection;
-        }
+        CollectionModel model = new FaroModelBuilder().Build(
+            typeof(TRecord), typeof(TKey), definition, _options.EmbeddingGenerator);
+        var mapper = new FaroRecordMapper(model);
+        IPayloadSerializer<FaroStoredRecord> serializer = _options.ResolveSerializer<TRecord>() is { } registered
+            ? new FaroRecordSerializerAdapter<TRecord>(registered, mapper)
+            : new FaroRecordJsonSerializer(model);
+        return new FaroVectorStoreCollection<TKey, TRecord>(this, name, model, mapper, serializer, _options);
     }
 
     /// <inheritdoc />
@@ -90,28 +77,12 @@ public sealed class FaroVectorStore : VectorStore
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentNullException.ThrowIfNull(definition);
-        lock (_gate)
-        {
-            if (_collections.TryGetValue(name, out object? existing))
-            {
-                return existing as VectorStoreCollection<object, Dictionary<string, object?>>
-                    ?? throw new VectorStoreException($"collection '{name}' is already open with a different schema")
-                    {
-                        VectorStoreSystemName = "faro",
-                        CollectionName = name,
-                    };
-            }
+        CollectionModel model = new FaroModelBuilder().BuildDynamic(definition, _options.EmbeddingGenerator);
 
-            Faro.Payload.IPayloadSerializer<Dictionary<string, object?>> serializer =
-                ResolveSerializer<Dictionary<string, object?>>(name);
-            CollectionModel model = BuildModel(
-                () => new FaroModelBuilder().BuildDynamic(definition, _options.EmbeddingGenerator),
-                name);
-            var collection = new FaroVectorStoreCollection<object, Dictionary<string, object?>>(
-                this, _db, name, model, serializer, _options);
-            _collections.Add(name, collection);
-            return collection;
-        }
+        // Dynamic records always use the model-driven serializer: a general-purpose JSON serializer
+        // of Dictionary<string, object?> cannot restore the declared CLR type of each value.
+        return new FaroVectorStoreCollection<object, Dictionary<string, object?>>(
+            this, name, model, new FaroRecordMapper(model), new FaroRecordJsonSerializer(model), _options);
     }
 
     /// <inheritdoc />
@@ -144,11 +115,6 @@ public sealed class FaroVectorStore : VectorStore
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         cancellationToken.ThrowIfCancellationRequested();
         _db.DeleteCollection(name);
-        lock (_gate)
-        {
-            _collections.Remove(name);
-        }
-
         return Task.CompletedTask;
     }
 
@@ -181,31 +147,5 @@ public sealed class FaroVectorStore : VectorStore
         }
 
         base.Dispose(disposing);
-    }
-
-    private Faro.Payload.IPayloadSerializer<TRecord> ResolveSerializer<TRecord>(string name)
-        where TRecord : class =>
-        _options.ResolveSerializer<TRecord>() ?? throw new VectorStoreException(
-            $"no source-generated payload serializer is registered for record type '{typeof(TRecord)}' " +
-            "(set FaroVectorStoreOptions.JsonSerializerContext or call RegisterPayloadSerializer)")
-        {
-            VectorStoreSystemName = "faro",
-            CollectionName = name,
-        };
-
-    private static CollectionModel BuildModel(Func<CollectionModel> build, string name)
-    {
-        try
-        {
-            return build();
-        }
-        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or NotSupportedException)
-        {
-            throw new VectorStoreException($"invalid record definition for collection '{name}': {exception.Message}", exception)
-            {
-                VectorStoreSystemName = "faro",
-                CollectionName = name,
-            };
-        }
     }
 }

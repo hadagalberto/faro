@@ -1,4 +1,3 @@
-using System.Globalization;
 using Faro.Payload;
 using Microsoft.Extensions.VectorData.ProviderServices;
 
@@ -6,22 +5,21 @@ namespace Faro.VectorData;
 
 /// <summary>
 /// Translates the abstractions' record model into the delegate-based (AOT-safe) Faro payload
-/// schema. Property access goes through the abstractions' <see cref="PropertyModel"/> accessors,
-/// so both attribute-annotated POCOs and explicit definitions work identically.
+/// schema over <see cref="FaroStoredRecord"/>. Views of the same schema (POCO or dynamic) produce
+/// the same fields, in the same order, as earlier versions of the connector.
 /// </summary>
 internal static class FaroSchemaFactory
 {
-    public static PayloadSchema<TRecord> Create<TRecord>(CollectionModel model, string collectionName)
-        where TRecord : class
+    public static PayloadSchema<FaroStoredRecord> Create(CollectionModel model, string collectionName)
     {
-        var schema = new PayloadSchema<TRecord>();
+        var schema = new PayloadSchema<FaroStoredRecord>();
 
         foreach (DataPropertyModel property in model.DataProperties)
         {
             string name = FaroVectorDataMapping.FieldName(property);
             if (property.IsFullTextIndexed)
             {
-                schema.FullText(name, record => property.GetValueAsObject(record) as string ?? string.Empty);
+                schema.FullText(name, record => record.Get(name) as string ?? string.Empty);
                 continue;
             }
 
@@ -34,16 +32,16 @@ internal static class FaroSchemaFactory
             switch (kind)
             {
                 case FieldKind.Keyword:
-                    schema.Keyword(name, record => property.GetValueAsObject(record) as string ?? string.Empty);
+                    schema.Keyword(name, record => FaroVectorDataMapping.ToKeyword(record.Get(name)));
                     break;
                 case FieldKind.Numeric:
-                    schema.Numeric(name, record => FaroVectorDataMapping.AsNumber(property.GetValueAsObject(record)));
+                    schema.Numeric(name, record => FaroVectorDataMapping.ToNumber(record.Get(name)));
                     break;
                 case FieldKind.Bool:
-                    schema.Bool(name, record => property.GetValueAsObject(record) is bool value && value);
+                    schema.Bool(name, record => record.Get(name) is true);
                     break;
                 case FieldKind.Tag:
-                    schema.Tags(name, record => (property.GetValueAsObject(record) as IEnumerable<string>) ?? []);
+                    schema.Tags(name, record => record.Get(name) as IEnumerable<string> ?? []);
                     break;
                 default:
                     throw FaroVectorDataMapping.Unsupported(collectionName, $"field kind '{kind}'");
@@ -60,8 +58,7 @@ internal static class FaroSchemaFactory
                 continue;
             }
 
-            schema.Keyword(name, record => Convert.ToString(
-                property.GetValueAsObject(record), CultureInfo.InvariantCulture) ?? string.Empty);
+            schema.Keyword(name, record => FaroVectorDataMapping.ToKeyword(record.Get(name)));
         }
 
         if (schema.FieldNames.Count == 0)

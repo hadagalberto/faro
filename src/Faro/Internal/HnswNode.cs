@@ -121,6 +121,22 @@ internal sealed class HnswNode
         }
     }
 
+    /// <summary>Replaces mapped vector slices with owned copies, so the mapping can be released.</summary>
+    internal void Detach()
+    {
+        VectorData vector = Vector;
+        VectorData? bits = Bits;
+        if (vector.IsMapped)
+        {
+            Volatile.Write(ref _vector, VectorData.FromFloats(vector.Floats.ToArray()));
+        }
+
+        if (bits is { IsMapped: true })
+        {
+            Volatile.Write(ref _bits, VectorData.FromBits(bits.Bits.ToArray()));
+        }
+    }
+
     /// <summary>Returns a consistent snapshot of all per-layer Algorithm 4 adjacency arrays.</summary>
     internal int[][] Neighbors => Volatile.Read(ref _neighbors);
 

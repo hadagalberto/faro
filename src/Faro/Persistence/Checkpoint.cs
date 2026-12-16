@@ -411,7 +411,7 @@ internal static class Checkpoint
         {
             throw new FaroEncryptionException(
                 FaroEncryptionError.NotEncrypted,
-                $"'{path}' is not encrypted; open it without FaroOptions.Encryption");
+                $"'{path}' is not encrypted; open it without FaroOptions.Encryption, then call FaroDb.Rekey to encrypt it");
         }
 
         long tableOffset = BinaryPrimitives.ReadInt64LittleEndian(header.AsSpan(32, 8));

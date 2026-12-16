@@ -66,7 +66,7 @@ internal sealed class WalFile : IDisposable
     private readonly string _path;
     private readonly Durability _durability;
     private readonly object _gate = new();
-    private readonly FaroEncryption? _encryption;
+    private FaroEncryption? _encryption;
     private FileStream? _stream;
     private FileCipher? _cipher;
     private ulong _generation;
@@ -320,10 +320,16 @@ internal sealed class WalFile : IDisposable
     /// Removes all WAL records and stamps the log with the generation of the checkpoint that now
     /// contains them. Called only after that checkpoint file is durable.
     /// </summary>
-    internal void ResetAfterCheckpoint(ulong generation)
+    /// <param name="generation">Generation of the checkpoint that holds the records.</param>
+    /// <param name="encryption">
+    /// The key of that checkpoint: the fresh log is written under it (a new salt either way), or
+    /// in plaintext when it is <see langword="null"/>. Differs from the current key after a rekey.
+    /// </param>
+    internal void ResetAfterCheckpoint(ulong generation, FaroEncryption? encryption)
     {
         lock (_gate)
         {
+            _encryption = encryption;
             _stream!.SetLength(0);
             _stream.Seek(0, SeekOrigin.Begin);
             WriteHeader(generation);
@@ -499,7 +505,7 @@ internal sealed class WalFile : IDisposable
         {
             throw new FaroEncryptionException(
                 FaroEncryptionError.NotEncrypted,
-                $"WAL '{path}' is not encrypted; open the database without FaroOptions.Encryption");
+                $"WAL '{path}' is not encrypted; open the database without FaroOptions.Encryption, then call FaroDb.Rekey to encrypt it");
         }
 
         using FileCipher? cipher = encryptionHeader?.CreateCipher(encryption!, FilePurpose.Wal);

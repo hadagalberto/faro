@@ -473,6 +473,8 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
     void IPersistedCollection.Rebind(MappedVectorRegion region, IReadOnlyDictionary<int, long> offsets) =>
         _collection.Index.RebindMappedVectors(region, offsets);
 
+    void IPersistedCollection.DetachMappedVectors() => _collection.Index.DetachMappedVectors();
+
     private void UpsertCore(TKey key, ReadOnlySpan<float> vector, TPayload payload)
     {
         ValidateArguments(key, vector, payload);

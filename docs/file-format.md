@@ -8,7 +8,8 @@ Faro persists one database as two files: a checkpoint (`knowledge.faro`) and its
 - Self-describing enough to reject unsupported versions and damaged pages cleanly.
 - Crash-safe: committed WAL records survive; a torn trailing write is ignored, truncated and reported on open.
 - Loud on damage: a damaged checkpoint page, page table or WAL record in the middle of the log is never mistaken for "absent" or "torn".
-- Deterministic: the same operation log on the same options produces byte-identical checkpoint files. (The in-memory graph after a reopen is not necessarily identical to the one before it: reopen completes reciprocal links and re-links unreachable nodes, see "Page contents" below.)
+- Confidential on request: an encrypted database (version 3, see "Encrypted files") holds no plaintext record data in any file.
+- Deterministic: the same operation log on the same options produces byte-identical checkpoint files (unencrypted databases only; encryption draws a random salt per file). (The in-memory graph after a reopen is not necessarily identical to the one before it: reopen completes reciprocal links and re-links unreachable nodes, see "Page contents" below.)
 
 ## Top-level layout
 
@@ -166,6 +167,44 @@ Replaying a collection create for a collection that already exists with the same
 3. Before the WAL reset, every byte after the WAL header is overwritten with zeros and flushed. The header keeps the previous generation while this happens, so a crash part-way leaves a stale log.
 
 On open, a stale log (whatever left it) is overwritten the same way before it is reset, and a leftover `<path>.purge` is resolved before the checkpoint is read: if `<path>` is missing (Windows' `ReplaceFile` stopped half-way) it is moved back; if its 128-byte header equals that of `<path>` (a crash between the Unix hard link and the rename, so both names are the live file) only the extra name is removed; otherwise it is the replaced checkpoint and is overwritten and deleted. See [secure delete](design/secure-delete.md) for the contract and the storage-level limits.
+
+## Encrypted files (version 3)
+
+A database opened with `FaroOptions.Encryption` writes version 3 of both files; an unencrypted database keeps writing version 2, byte for byte as above. Readers accept versions 1, 2 and 3. Version 3 always means encrypted. The design, the key derivation and the threat model are in [encryption at rest](design/encryption-at-rest.md); this section is the byte layout.
+
+Cipher `1` is AES-256-GCM (96-bit nonce, 128-bit tag). Each file has a 32-byte random salt; its key is `HKDF-SHA256(caller key, salt, "faro/v1/checkpoint")` or `"faro/v1/wal"`, and its key check is the first 16 bytes of `HKDF-SHA256(caller key, salt, "faro/v1/key-check")`. Both files carry the same 52-byte encryption header:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 1 | Cipher id (`1`) |
+| 1 | 3 | Reserved (zero) |
+| 4 | 32 | File salt |
+| 36 | 16 | Key check |
+
+### Checkpoint
+
+The 128-byte header keeps the version-2 fields at the same offsets, with these differences: the version is `3`, the database id is zero, the page-table CRC32C covers the stored (encrypted) table, the encryption header occupies bytes `[68,120)` and a CRC32C over those bytes sits at offset 120. A mismatch of that CRC is a bad header (`InvalidDataException`).
+
+The page table is stored as `pageCount × 32` bytes of ciphertext followed by a 16-byte tag, sealed with nonce `uint32 1 || uint64 0` and associated data `generation (8) || page count (4) || collection count (4)`. Pages start at the next 64-byte boundary after it. Each page is stored as ciphertext followed by its tag, sealed with nonce `uint32 2 || uint64 page index` and associated data `kind (1) || collection id (4) || page index (4) || generation (8)`; its table entry records the stored length and the CRC32C of the stored bytes. CRCs are checked before decryption, so damage is reported exactly as for version 2; a CRC-valid table or page whose tag does not verify is reported as corruption ("failed authentication"). Encrypted checkpoints are not memory-mapped.
+
+### WAL
+
+The header is 80 bytes:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | Magic `FAROWAL1` |
+| 8 | 4 | Version (`3`) |
+| 12 | 4 | Reserved (zero) |
+| 16 | 8 | Generation of the checkpoint these records apply to |
+| 24 | 52 | Encryption header |
+| 76 | 4 | CRC32C over bytes `[0,76)` |
+
+Every frame keeps the version-2 framing (`length`, `crc32c` over `type || payload`, `type`) with type `5`; its payload is a random 12-byte nonce, then the AES-GCM ciphertext of `record type || record payload`, then the tag, with associated data `frame offset (8) || generation (8)`. A new salt is drawn whenever the log is created or reset. Recovery checks the CRC first, so torn tails and mid-log damage are classified exactly as described above; a CRC-valid frame whose tag does not verify is a malformed record. A stale log is ignored before its key is checked.
+
+### Keys
+
+A missing key for a version-3 file, a wrong key, a key for a version-1/2 file or an unknown cipher id raises `FaroEncryptionException` (`KeyRequired`, `WrongKey`, `NotEncrypted`, `UnsupportedCipher`), in salvage mode too, and leaves the files untouched. `FaroDb.Rekey` writes a checkpoint under a new key (or none), then erases the previous checkpoint and the log as `Purge` does and restarts the log under the new key; a log left under the old key by a crash in between is stale and ignored.
 
 ## Lock file
 

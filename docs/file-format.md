@@ -159,7 +159,13 @@ Replaying a collection create for a collection that already exists with the same
 
 ## Purge
 
-`FaroDb.Purge()` writes a checkpoint exactly as above and then, before the WAL reset, overwrites every byte after the WAL header with zeros and flushes the log to disk. The header keeps the previous generation while this happens, so a crash part-way leaves a stale log that the next open ignores. Released WAL blocks therefore hold zeros instead of the deleted records. See [secure delete](design/secure-delete.md) for the contract and the storage-level limits.
+`FaroDb.Purge()` writes a checkpoint as above with three differences, so that released blocks hold zeros instead of deleted records:
+
+1. A leftover `<path>.tmp` from an earlier crash is overwritten with zeros and flushed before the name is reused.
+2. The new checkpoint is installed with `File.Replace(<path>.tmp, <path>, <path>.purge)`. `<path>` always names a complete checkpoint (Windows renames the old file to `<path>.purge`; .NET on Unix hard-links it there, then renames the new file over `<path>`). After the rename, `<path>.purge` is overwritten with zeros, flushed and deleted.
+3. Before the WAL reset, every byte after the WAL header is overwritten with zeros and flushed. The header keeps the previous generation while this happens, so a crash part-way leaves a stale log.
+
+On open, a stale log (whatever left it) is overwritten the same way before it is reset, and a leftover `<path>.purge` is resolved before the checkpoint is read: if `<path>` is missing (Windows' `ReplaceFile` stopped half-way) it is moved back; if its 128-byte header equals that of `<path>` (a crash between the Unix hard link and the rename, so both names are the live file) only the extra name is removed; otherwise it is the replaced checkpoint and is overwritten and deleted. See [secure delete](design/secure-delete.md) for the contract and the storage-level limits.
 
 ## Lock file
 

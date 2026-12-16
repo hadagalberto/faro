@@ -6,7 +6,11 @@ namespace Faro.Persistence;
 internal readonly record struct WalRecord(byte Type, ReadOnlyMemory<byte> Payload);
 
 /// <summary>The end of the recoverable prefix and whether a fresh header is required.</summary>
-internal readonly record struct WalReplay(long ValidLength, bool ResetRequired);
+/// <remarks>
+/// <c>Stale</c> marks a log whose records are all in the checkpoint already; its
+/// records are overwritten before the reset (docs/design/secure-delete.md).
+/// </remarks>
+internal readonly record struct WalReplay(long ValidLength, bool ResetRequired, bool Stale = false);
 
 /// <summary>
 /// Append-only write-ahead log with a CRC32C per record (Castagnoli) and a checkpoint generation
@@ -64,6 +68,14 @@ internal sealed class WalFile : IDisposable
 
         if (replay.ResetRequired || _stream.Length < HeaderSizeV1 || replay.ValidLength < HeaderSizeV1)
         {
+            if (replay.Stale)
+            {
+                // Left by a crash between installing a checkpoint and resetting the log (an
+                // interrupted Purge included). Every record is in the checkpoint; overwrite them
+                // rather than release their blocks unchanged.
+                OverwriteRecords(_stream);
+            }
+
             _stream.SetLength(0);
             _stream.Seek(0, SeekOrigin.Begin);
             WriteHeader(generation);
@@ -181,21 +193,25 @@ internal sealed class WalFile : IDisposable
     {
         lock (_gate)
         {
-            FileStream stream = _stream!;
-            stream.Flush(flushToDisk: false);
-            long length = stream.Length;
-            int headerSize = HeaderSizeV1;
-            if (length >= 12)
-            {
-                Span<byte> prefix = stackalloc byte[12];
-                stream.Seek(0, SeekOrigin.Begin);
-                stream.ReadExactly(prefix);
-                headerSize = BinaryPrimitives.ReadUInt32LittleEndian(prefix[8..]) == 1 ? HeaderSizeV1 : HeaderSize;
-            }
-
-            SecureErase.Overwrite(stream, Math.Min(headerSize, length), length);
-            stream.Seek(length, SeekOrigin.Begin);
+            OverwriteRecords(_stream!);
         }
+    }
+
+    private static void OverwriteRecords(FileStream stream)
+    {
+        stream.Flush(flushToDisk: false);
+        long length = stream.Length;
+        int headerSize = HeaderSizeV1;
+        if (length >= 12)
+        {
+            Span<byte> prefix = stackalloc byte[12];
+            stream.Seek(0, SeekOrigin.Begin);
+            stream.ReadExactly(prefix);
+            headerSize = BinaryPrimitives.ReadUInt32LittleEndian(prefix[8..]) == 1 ? HeaderSizeV1 : HeaderSize;
+        }
+
+        SecureErase.Overwrite(stream, Math.Min(headerSize, length), length);
+        stream.Seek(length, SeekOrigin.Begin);
     }
 
     /// <summary>
@@ -307,7 +323,7 @@ internal sealed class WalFile : IDisposable
                 $"WAL generation {generation} predates checkpoint generation {checkpointGeneration}; " +
                 "its records are already in the checkpoint, so the log was ignored and reset",
                 RecoveryIssueKind.StaleLog);
-            return new WalReplay(0, ResetRequired: true);
+            return new WalReplay(0, ResetRequired: true, Stale: true);
         }
 
         if (generation > checkpointGeneration)

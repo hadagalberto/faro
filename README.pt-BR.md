@@ -243,6 +243,12 @@ Na abertura o WAL é replayado. Um registro incompleto no fim do arquivo (crash 
 
 As páginas de vetores do checkpoint são lidas via memory map. A reabertura carrega o grafo gravado e completa os links recíprocos e os nós que deleções deixaram inalcançáveis, então resultados aproximados (HNSW) podem diferir um pouco entre a sessão que gravou o arquivo e a que o reabriu. `FaroDb.InMemory()` oferece a mesma API sem arquivos. O formato binário está documentado em [docs/file-format.md](docs/file-format.md).
 
+### Apagar dados de verdade (LGPD / GDPR)
+
+`Delete` esconde o registro na hora, mas os bytes dele continuam no WAL e no checkpoint atual até o próximo checkpoint. Quando o registro precisa sair do disco de verdade, por exemplo para atender a um pedido de eliminação pela LGPD (art. 18, VI) ou pelo GDPR, chame `db.Purge()` (ou `await db.PurgeAsync()`) depois das deleções. Ele grava um checkpoint sem os dados apagados e depois sobrescreve com zeros o checkpoint anterior, qualquer arquivo temporário deixado por um crash anterior e o WAL, faz fsync, e só então os apaga ou trunca. Quando ele retorna, nenhum arquivo do Faro guarda o vetor, a chave, o payload ou os termos de texto de um registro apagado, sobrescrito por `Upsert` ou removido junto com a coleção antes da chamada. Um crash durante o `Purge` nunca traz de volta dados apagados nem perde dados confirmados; chame-o de novo depois de reabrir. Um `Checkpoint()` comum também tira os registros apagados dos arquivos, mas libera os blocos antigos sem sobrescrevê-los.
+
+O que uma biblioteca não alcança: SSDs e memória flash remapeiam escritas (wear levelling), sistemas de arquivos copy-on-write (Btrfs, ZFS, APFS) nunca sobrescrevem no lugar, e snapshots, backups, swap e arquivos de hibernação guardam cópias próprias. Para esses casos, criptografe o volume (BitLocker, LUKS, FileVault) e apague você mesmo as cópias `.wal.corrupt` de salvamento. Detalhes (em inglês): [docs/design/secure-delete.md](docs/design/secure-delete.md).
+
 ## Distâncias
 
 | Métrica | API | Ordem | Observações |

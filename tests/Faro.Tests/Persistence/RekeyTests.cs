@@ -53,7 +53,13 @@ public class RekeyTests : PersistenceTestBase
         string path = DbPath();
         using (FaroDb db = FaroDb.Open(path))
         {
-            FaroDbCollection<string, Doc> docs = Populate(db);
+            Populate(db);
+        }
+
+        // Reopened, the checkpointed vectors are read through the memory map.
+        using (FaroDb db = FaroDb.Open(path))
+        {
+            FaroDbCollection<string, Doc> docs = db.GetOrCreateCollection<string, Doc>("docs", Options());
             Assert.True(docs.Index.UsesMappedVectors);
             Assert.NotEmpty(RawFileScan.FilesContaining(Root, RawFileScan.Bytes(SentinelTenant)));
             Assert.NotEmpty(RawFileScan.FilesContaining(Root, RawFileScan.Bytes(WalTenant)));

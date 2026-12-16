@@ -2244,6 +2244,19 @@ public sealed class HnswIndex
         }
     }
 
+    /// <summary>
+    /// Copies every memory-mapped vector into an owned array, before a mapping is released without
+    /// a successor (a database that becomes encrypted is never mapped again).
+    /// </summary>
+    internal void DetachMappedVectors()
+    {
+        HnswGraphView view = CaptureView();
+        for (int id = 0; id < view.Count; id++)
+        {
+            view.Nodes[id]?.Detach();
+        }
+    }
+
     /// <summary>Rebinds all mapped vector slices after a checkpoint replaces the backing file.</summary>
     internal void RebindMappedVectors(MappedVectorRegion region, IReadOnlyDictionary<int, long> offsets)
     {

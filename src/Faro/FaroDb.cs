@@ -10,6 +10,7 @@ internal interface IPersistedCollection
     int CollectionId { get; }
     Bm25Snapshot GetTextSnapshot();
     void Rebind(MappedVectorRegion region, IReadOnlyDictionary<int, long> offsets);
+    void DetachMappedVectors();
 }
 
 /// <summary>
@@ -117,8 +118,14 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
     /// <summary>Whether this database has no file and no WAL.</summary>
     public bool IsInMemory { get; }
 
-    /// <summary>The options this database was opened with.</summary>
+    /// <summary>The options this database was opened with. <see cref="Rekey"/> does not change them.</summary>
     public FaroOptions Options { get; }
+
+    /// <summary>
+    /// Whether the database files are encrypted: the key given at open, or the last
+    /// <see cref="Rekey"/>. Always <see langword="false"/> in in-memory mode.
+    /// </summary>
+    public bool IsEncrypted => _encryption is not null;
 
     /// <summary>
     /// What recovery found while opening. Damage (<see cref="RecoveryIssueKind.Corruption"/>) is
@@ -451,10 +458,65 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         Task.Run(Purge, cancellationToken);
 
     /// <summary>
-    /// Writes and installs a checkpoint, then resets the WAL. With <paramref name="erase"/>, the
-    /// WAL records are overwritten with zeros before the reset (see <see cref="Purge"/>).
+    /// Changes the encryption key of the database files: writes a checkpoint under
+    /// <paramref name="newKey"/>, then erases everything the previous key protected exactly as
+    /// <see cref="Purge"/> does, and restarts the write-ahead log under the new key. Rotates a key,
+    /// encrypts a database opened without a key (pass a key), or decrypts one (pass
+    /// <see langword="null"/>).
     /// </summary>
-    private void WriteCheckpoint(bool erase)
+    /// <param name="newKey">
+    /// The key to use from now on, or <see langword="null"/> to store the database unencrypted.
+    /// Keep it alive while the database is open; later opens must pass it in
+    /// <see cref="FaroOptions.Encryption"/>.
+    /// </param>
+    /// <remarks>
+    /// <para>
+    /// Crypto-erase: copies of old blocks that overwriting cannot reach (SSD wear levelling,
+    /// copy-on-write file systems, snapshots, backups) stay encrypted under the previous key.
+    /// Rekey, then destroy the previous key wherever it is kept, and those copies can no longer be
+    /// read. See <c>docs/design/encryption-at-rest.md</c>.
+    /// </para>
+    /// <para>
+    /// If the call throws or the process dies, the database is under one of the two keys: open it
+    /// with the new key first and fall back to the previous one on
+    /// <see cref="FaroEncryptionError.WrongKey"/> (or a missing key). A log left under the previous
+    /// key next to a checkpoint under the new one is recognised as stale, erased and restarted.
+    /// </para>
+    /// <para>
+    /// <see cref="Options"/> keeps the options given at open; <see cref="IsEncrypted"/> follows the
+    /// change. Costs one purge. In-memory databases have no files, so the call does nothing.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ObjectDisposedException">The database or <paramref name="newKey"/> is disposed.</exception>
+    public void Rekey(FaroEncryption? newKey)
+    {
+        ThrowIfDisposed();
+        if (newKey is not null)
+        {
+            // Fails now, before anything is written, if the caller already disposed the key.
+            _ = newKey.Key.Length;
+        }
+
+        if (IsInMemory)
+        {
+            return;
+        }
+
+        WriteCheckpoint(erase: true, changeKey: true, newKey);
+    }
+
+    /// <summary>Runs <see cref="Rekey"/> on the thread pool (no asynchronous I/O underneath).</summary>
+    /// <param name="newKey">The key to use from now on, or <see langword="null"/> to decrypt.</param>
+    /// <param name="cancellationToken">Cancels the wait before the rekey starts.</param>
+    public Task RekeyAsync(FaroEncryption? newKey, CancellationToken cancellationToken = default) =>
+        Task.Run(() => Rekey(newKey), cancellationToken);
+
+    /// <summary>
+    /// Writes and installs a checkpoint, then resets the WAL. With <paramref name="erase"/>, the
+    /// WAL records are overwritten with zeros before the reset (see <see cref="Purge"/>). With
+    /// <paramref name="changeKey"/>, the checkpoint and the fresh log use <paramref name="newKey"/>.
+    /// </summary>
+    private void WriteCheckpoint(bool erase, bool changeKey = false, FaroEncryption? newKey = null)
     {
         // Lock order must match GetOrCreateCollection: collection registry first, then the
         // read/write gate that excludes in-flight mutations.
@@ -480,7 +542,18 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                 // generation. A crash between the rename and the reset leaves a log with the old
                 // generation, which the next open recognises as already checkpointed.
                 ulong generation = _generation + 1;
+                FaroEncryption? encryption = changeKey ? newKey : _encryption;
                 bool hadMapping = _mapped is not null;
+                if (encryption is not null && hadMapping)
+                {
+                    // The database becomes encrypted and will not be mapped again: copy the mapped
+                    // vectors into arrays while the old mapping is still open.
+                    foreach (IPersistedCollection collection in collections)
+                    {
+                        collection.DetachMappedVectors();
+                    }
+                }
+
                 try
                 {
                     Faro.Persistence.Checkpoint.Write(Path!, databaseId, generation, _state.Snapshot(), text, () =>
@@ -488,7 +561,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                         // Windows requires the previous mapping to be closed before replacement.
                         _mapped?.Dispose();
                         _mapped = null;
-                    }, keepReplaced: erase, encryption: _encryption);
+                    }, keepReplaced: erase, encryption: encryption);
                 }
                 catch when (hadMapping && _mapped is null)
                 {
@@ -498,11 +571,16 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                 }
 
                 _generation = generation;
-                if (_encryption is null)
+                _encryption = encryption;
+                if (encryption is null)
                 {
                     _vectorOffsets = Faro.Persistence.Checkpoint.ReadVectorOffsets(
                         Path!, Options.Recovery, _recoveryReport);
                     RebindCheckpoint(collections);
+                }
+                else
+                {
+                    _vectorOffsets = [];
                 }
 
                 TestHooks.AfterCheckpointRename?.Invoke();
@@ -515,7 +593,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                     TestHooks.AfterWalOverwrite?.Invoke(Path!);
                 }
 
-                _wal.ResetAfterCheckpoint(generation);
+                _wal.ResetAfterCheckpoint(generation, encryption);
             }
             finally
             {

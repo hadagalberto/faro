@@ -1,6 +1,6 @@
 # Design: encryption at rest
 
-Status: in progress. This document is the plan and the contract; each section says what is implemented. Motivation: a Faro database can hold personal and clinical data (vectors derived from text, the payload JSON, full-text terms and keys). Data-protection laws such as Brazil's LGPD (art. 46) and the GDPR (art. 32) ask for technical measures that keep such data unreadable to someone who gets a copy of the files: a stolen laptop, a leaked backup, a disk returned to a cloud provider. [Secure delete](secure-delete.md) removes deleted records from Faro's files but cannot reach copies that SSDs, copy-on-write file systems, snapshots and backups keep; encryption with key destruction is the robust answer there.
+Status: implemented (checkpoint and WAL encryption, typed key errors, `Rekey`). This document is the design and the contract; the byte layout is also in [the file format](../file-format.md#encrypted-files-version-3). Motivation: a Faro database can hold personal and clinical data (vectors derived from text, the payload JSON, full-text terms and keys). Data-protection laws such as Brazil's LGPD (art. 46) and the GDPR (art. 32) ask for technical measures that keep such data unreadable to someone who gets a copy of the files: a stolen laptop, a leaked backup, a disk returned to a cloud provider. [Secure delete](secure-delete.md) removes deleted records from Faro's files but cannot reach copies that SSDs, copy-on-write file systems, snapshots and backups keep; encryption with key destruction is the robust answer there.
 
 ## Goals
 
@@ -161,4 +161,4 @@ Protected: someone who reads or copies the files at rest (backups, disks, snapsh
 1. Design (this document) and the internal primitives: `FaroEncryption`, key derivation, key check, AEAD seal/open, the encryption header, `FaroEncryptionException`. Unit tests: round trip, wrong key, tampering, nonce uniqueness, known-answer vectors that pin the derivation. *(implemented)*
 2. Encrypted checkpoints (version 3 header, encrypted page table and pages, no memory map). *(implemented)*
 3. Encrypted WAL (version 3 header and sealed frames) with recovery, torn-tail, mismatch and crash tests; the public option. *(implemented)*
-4. `Rekey`, documentation (README, file format, changelog) and raw-file scans that prove no plaintext sentinel reaches the disk.
+4. `Rekey`, documentation (README, file format, changelog) and raw-file scans that prove no plaintext sentinel reaches the disk. *(implemented)*

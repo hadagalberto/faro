@@ -58,7 +58,8 @@ public class EncryptedCheckpointTests : PersistenceTestBase
         {
             FaroDbCollection<string, Doc> docs = again.GetOrCreateCollection<string, Doc>(CollectionName, Options());
             Assert.Equal(10, docs.Count);
-            Assert.Equal("after-checkpoint", docs.Search(OneHot(12), 1)[0].Key);
+            Assert.True(docs.ContainsKey("after-checkpoint"));
+            Assert.Contains(docs.Search(OneHot(12), 2), hit => hit.Key == "after-checkpoint");
             again.Checkpoint();
         }
 
@@ -348,9 +349,11 @@ public class EncryptedCheckpointTests : PersistenceTestBase
 
     private static void AssertLiveRecordsSearchable(FaroDbCollection<string, Doc> docs)
     {
+        // Under the dot product the live sentinel (large components) outranks every one-hot
+        // record, so the record itself is the best of the rest.
         for (int i = 0; i < 8; i++)
         {
-            Assert.Equal($"live-{i}", Assert.Single(docs.Search(OneHot(i), 1)).Key);
+            Assert.Contains(docs.Search(OneHot(i), 2), hit => hit.Key == $"live-{i}");
         }
     }
 

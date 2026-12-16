@@ -46,8 +46,15 @@ internal sealed class PersistedNode
         return new PersistedNode(id, level, deleted, vector, neighbors, backbone);
     }
 
-    internal PersistedNode WithDeleted(bool deleted) =>
-        new(Id, Level, deleted, Vector, Neighbors, Backbone);
+    /// <summary>
+    /// The tombstone that replaces this node once it is deleted: id, level and the deleted flag
+    /// only. The vector becomes zero bytes of the same length and the adjacency lists are dropped,
+    /// so no checkpoint written afterwards carries the deleted vector or the links derived from it
+    /// (docs/design/secure-delete.md). The layout matches the hole tombstones checkpoints already
+    /// write, so every reader accepts it.
+    /// </summary>
+    internal PersistedNode ToTombstone() =>
+        new(Id, Level, deleted: true, new byte[Vector.Length], [], []);
 
     /// <summary>Writes one node's topology arrays without the vector blob (graph page layout).</summary>
     internal void WriteLayersOnly(ByteWriter writer)

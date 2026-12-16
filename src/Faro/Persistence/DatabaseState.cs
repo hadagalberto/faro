@@ -77,7 +77,7 @@ internal sealed class CollectionState
         {
             if (_nodes.TryGetValue(id, out PersistedNode? node))
             {
-                _nodes[id] = node.WithDeleted(true);
+                _nodes[id] = node.ToTombstone();
             }
 
             if (_records.Remove(id, out PersistedRecord? record))

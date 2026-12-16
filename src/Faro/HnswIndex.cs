@@ -1882,7 +1882,10 @@ public sealed class HnswIndex
                             Quantizer? quantizer = Volatile.Read(ref _quantizer);
                             if (quantizer is null)
                             {
-                                if (_trainingSample.Count < QuantizationRuntime.TrainingSampleSize)
+                                // A persisted tombstone holds zero bytes, not the deleted vector
+                                // (docs/design/secure-delete.md); training on it would widen
+                                // the int8 ranges toward zero.
+                                if (!node.Deleted && _trainingSample.Count < QuantizationRuntime.TrainingSampleSize)
                                 {
                                     _trainingSample.Add(TrainingVector(node));
                                 }

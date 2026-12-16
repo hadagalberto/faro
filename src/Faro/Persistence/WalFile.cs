@@ -167,6 +167,38 @@ internal sealed class WalFile : IDisposable
     }
 
     /// <summary>
+    /// Overwrites every record (and any discarded tail) with zeros and flushes them to the device,
+    /// keeping the file length and the header. Called only after the checkpoint that contains the
+    /// records is durable and installed, and followed by <see cref="ResetAfterCheckpoint"/>.
+    /// </summary>
+    /// <remarks>
+    /// The header, which still carries the generation the records were written against, is left
+    /// intact: a crash part-way through leaves a log older than the installed checkpoint, which the
+    /// next open ignores as stale instead of replaying half-erased records
+    /// (docs/design/secure-delete.md).
+    /// </remarks>
+    internal void OverwriteRecords()
+    {
+        lock (_gate)
+        {
+            FileStream stream = _stream!;
+            stream.Flush(flushToDisk: false);
+            long length = stream.Length;
+            int headerSize = HeaderSizeV1;
+            if (length >= 12)
+            {
+                Span<byte> prefix = stackalloc byte[12];
+                stream.Seek(0, SeekOrigin.Begin);
+                stream.ReadExactly(prefix);
+                headerSize = BinaryPrimitives.ReadUInt32LittleEndian(prefix[8..]) == 1 ? HeaderSizeV1 : HeaderSize;
+            }
+
+            SecureErase.Overwrite(stream, Math.Min(headerSize, length), length);
+            stream.Seek(length, SeekOrigin.Begin);
+        }
+    }
+
+    /// <summary>
     /// Removes all WAL records and stamps the log with the generation of the checkpoint that now
     /// contains them. Called only after that checkpoint file is durable.
     /// </summary>

@@ -392,6 +392,61 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
             throw new InvalidOperationException("an in-memory database has no checkpoint file");
         }
 
+        WriteCheckpoint(erase: false);
+    }
+
+    /// <summary>Runs <see cref="Checkpoint"/> on the thread pool (no asynchronous I/O underneath).</summary>
+    /// <param name="cancellationToken">Cancels the wait before the checkpoint starts.</param>
+    public Task CheckpointAsync(CancellationToken cancellationToken = default) =>
+        Task.Run(Checkpoint, cancellationToken);
+
+    /// <summary>
+    /// Erases deleted data from the database files: writes a checkpoint, then overwrites the
+    /// write-ahead log with zeros before releasing it. Use it after deleting personal data to
+    /// honour an erasure request (LGPD art. 18, GDPR art. 17).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// After this method returns, no file Faro manages for the database (<c>path</c>,
+    /// <c>path.wal</c>) contains the vector, key, payload or full-text bytes of any record that was
+    /// deleted with <c>Delete</c>, replaced by an <c>Upsert</c> on the same key, or dropped with
+    /// <see cref="DeleteCollection"/> before the call. A crash during the call never brings those
+    /// bytes back and never loses a committed live record.
+    /// </para>
+    /// <para>
+    /// The log's blocks are overwritten in place and flushed before the log is truncated. Faro
+    /// cannot reach copies that the storage keeps on its own: SSD wear levelling, copy-on-write
+    /// file systems, snapshots and backups. Use encryption at rest for those, and see
+    /// <c>docs/design/secure-delete.md</c> for the full list of limits. Salvage copies
+    /// (<c>path.wal.corrupt</c>) are never touched.
+    /// </para>
+    /// <para>
+    /// Costs one checkpoint plus one write of the log's size. In-memory databases have no files,
+    /// so the call returns immediately.
+    /// </para>
+    /// </remarks>
+    public void Purge()
+    {
+        ThrowIfDisposed();
+        if (IsInMemory)
+        {
+            return;
+        }
+
+        WriteCheckpoint(erase: true);
+    }
+
+    /// <summary>Runs <see cref="Purge"/> on the thread pool (no asynchronous I/O underneath).</summary>
+    /// <param name="cancellationToken">Cancels the wait before the purge starts.</param>
+    public Task PurgeAsync(CancellationToken cancellationToken = default) =>
+        Task.Run(Purge, cancellationToken);
+
+    /// <summary>
+    /// Writes and installs a checkpoint, then resets the WAL. With <paramref name="erase"/>, the
+    /// WAL records are overwritten with zeros before the reset (see <see cref="Purge"/>).
+    /// </summary>
+    private void WriteCheckpoint(bool erase)
+    {
         // Lock order must match GetOrCreateCollection: collection registry first, then the
         // read/write gate that excludes in-flight mutations.
         lock (_collectionGate)
@@ -438,6 +493,13 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                     Path!, Options.Recovery, _recoveryReport);
                 RebindCheckpoint(collections);
                 TestHooks.AfterCheckpointRename?.Invoke();
+                if (erase)
+                {
+                    // Every record is now in the installed checkpoint, so the log's bytes can go.
+                    _wal.OverwriteRecords();
+                    TestHooks.AfterWalOverwrite?.Invoke(Path!);
+                }
+
                 _wal.ResetAfterCheckpoint(generation);
             }
             finally
@@ -446,11 +508,6 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
             }
         }
     }
-
-    /// <summary>Runs <see cref="Checkpoint"/> on the thread pool (no asynchronous I/O underneath).</summary>
-    /// <param name="cancellationToken">Cancels the wait before the checkpoint starts.</param>
-    public Task CheckpointAsync(CancellationToken cancellationToken = default) =>
-        Task.Run(Checkpoint, cancellationToken);
 
     private void RebindCheckpoint(List<IPersistedCollection> collections)
     {
@@ -723,5 +780,11 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
     {
         /// <summary>Runs after a new checkpoint has been renamed into place and before the WAL is reset.</summary>
         internal static Action? AfterCheckpointRename { get; set; }
+
+        /// <summary>
+        /// Runs during <see cref="Purge"/> after the WAL records were overwritten and before the
+        /// log is reset. Receives the database path so concurrent tests can ignore other databases.
+        /// </summary>
+        internal static Action<string>? AfterWalOverwrite { get; set; }
     }
 }

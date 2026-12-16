@@ -18,17 +18,23 @@ using Faro.Payload;
 //                                                   crash inside Purge at <stage>: 0 after the
 //                                                   rename, 1 after overwriting the replaced
 //                                                   checkpoint, 2 after overwriting the WAL
+//
+// An optional fifth argument "encrypted" opens the database with encryption at rest, using the
+// synthetic test key byte i = 0x5A ^ i (EncryptedWalTests reopens with the same key).
 if (args.Length < 3)
 {
-    throw new ArgumentException("expected: <db path> <durability> <record count> [batch|single|checkpoint-crash|upsert-forever|hold-open|purge-crash]");
+    throw new ArgumentException("expected: <db path> <durability> <record count> [batch|single|checkpoint-crash|upsert-forever|hold-open|purge-crash] [encrypted]");
 }
 
 string path = args[0];
 var durability = (Durability)int.Parse(args[1]);
 int count = int.Parse(args[2]);
 string mode = args.Length > 3 ? args[3] : "batch";
+using FaroEncryption? encryption = args.Length > 4 && args[4] == "encrypted"
+    ? FaroEncryption.FromKey(Enumerable.Range(0, 32).Select(i => (byte)(0x5A ^ i)).ToArray())
+    : null;
 
-using var db = FaroDb.Open(path, new FaroOptions { Durability = durability });
+using var db = FaroDb.Open(path, new FaroOptions { Durability = durability, Encryption = encryption });
 
 switch (mode)
 {

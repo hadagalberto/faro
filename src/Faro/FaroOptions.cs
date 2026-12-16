@@ -30,5 +30,5 @@ public sealed class FaroOptions
     /// missing key, or a key for an unencrypted file, raises <see cref="FaroEncryptionException"/>.
     /// See <c>docs/design/encryption-at-rest.md</c>.
     /// </summary>
-    internal FaroEncryption? Encryption { get; set; }
+    public FaroEncryption? Encryption { get; set; }
 }

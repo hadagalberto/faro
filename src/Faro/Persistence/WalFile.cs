@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 
 namespace Faro.Persistence;
 
@@ -7,10 +8,17 @@ internal readonly record struct WalRecord(byte Type, ReadOnlyMemory<byte> Payloa
 
 /// <summary>The end of the recoverable prefix and whether a fresh header is required.</summary>
 /// <remarks>
+/// <para>
 /// <c>Stale</c> marks a log whose records are all in the checkpoint already; its
 /// records are overwritten before the reset (docs/design/secure-delete.md).
+/// </para>
+/// <para>
+/// <c>Encryption</c> is the header of an encrypted log whose records are kept, so appends can
+/// continue under the same file key.
+/// </para>
 /// </remarks>
-internal readonly record struct WalReplay(long ValidLength, bool ResetRequired, bool Stale = false);
+internal readonly record struct WalReplay(
+    long ValidLength, bool ResetRequired, bool Stale = false, EncryptionHeader? Encryption = null);
 
 /// <summary>
 /// Append-only write-ahead log with a CRC32C per record (Castagnoli) and a checkpoint generation
@@ -34,9 +42,21 @@ internal sealed class WalFile : IDisposable
     internal const string Suffix = ".wal";
     internal const int HeaderSizeV1 = 16;
     internal const int HeaderSize = 32;
+
+    /// <summary>Header of an encrypted log (version 3, docs/design/encryption-at-rest.md).</summary>
+    internal const int EncryptedHeaderSize = 80;
     private const int FrameHeaderSize = 9;
     private const int MaxRecordBytes = 256 * 1024 * 1024;
     private const uint CurrentVersion = 2;
+    private const uint EncryptedVersion = 3;
+    private const int EncryptionHeaderOffset = 24;
+    private const int EncryptedHeaderChecksumOffset = EncryptionHeaderOffset + EncryptionHeader.Size;
+
+    /// <summary>Type byte of every frame in an encrypted log; the real type is inside the ciphertext.</summary>
+    internal const byte SealedRecordType = 5;
+
+    /// <summary>Nonce, record type byte and tag added to each payload in an encrypted log.</summary>
+    private const int SealOverhead = FileCipher.NonceSize + 1 + FileCipher.TagSize;
 
     /// <summary>Records appended between two fsyncs in Batched mode (they still reach the OS on every append).</summary>
     private const int FlushIntervalAppends = 256;
@@ -46,7 +66,10 @@ internal sealed class WalFile : IDisposable
     private readonly string _path;
     private readonly Durability _durability;
     private readonly object _gate = new();
+    private readonly FaroEncryption? _encryption;
     private FileStream? _stream;
+    private FileCipher? _cipher;
+    private ulong _generation;
     private bool _dirty;
     private bool _disposed;
     private bool _discardTailOnFirstAppend;
@@ -58,10 +81,18 @@ internal sealed class WalFile : IDisposable
     /// <param name="replay">The scan result; appends start at <see cref="WalReplay.ValidLength"/>.</param>
     /// <param name="generation">Checkpoint generation written into a fresh header.</param>
     /// <param name="truncateTornTail">Whether to remove a discarded tail immediately.</param>
-    internal WalFile(string path, Durability durability, WalReplay replay, ulong generation, bool truncateTornTail)
+    /// <param name="encryption">
+    /// The key of an encrypted database: a fresh log gets a version-3 header with a new salt, and
+    /// every frame is sealed. <see cref="Scan"/> already checked that a kept log matches it.
+    /// </param>
+    internal WalFile(
+        string path, Durability durability, WalReplay replay, ulong generation, bool truncateTornTail,
+        FaroEncryption? encryption = null)
     {
         _path = path;
         _durability = durability;
+        _encryption = encryption;
+        _generation = generation;
         _stream = new FileStream(
             path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read,
             bufferSize: 64 * 1024, FileOptions.SequentialScan);
@@ -83,6 +114,13 @@ internal sealed class WalFile : IDisposable
         }
         else
         {
+            if (replay.Encryption is not null)
+            {
+                _cipher = replay.Encryption.CreateCipher(
+                    encryption ?? throw new InvalidOperationException("an encrypted log needs its key"),
+                    FilePurpose.Wal);
+            }
+
             // Never append after bytes recovery decided not to keep: a frame written behind a torn
             // tail would be unreachable, and the next open would read the tail as mid-log damage.
             _stream.Seek(replay.ValidLength, SeekOrigin.Begin);
@@ -110,14 +148,6 @@ internal sealed class WalFile : IDisposable
             throw new InvalidOperationException("WAL record exceeds the maximum supported size");
         }
 
-        var frame = new byte[FrameHeaderSize + bytes.Length];
-        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(0, 4), bytes.Length);
-        Span<byte> typeByte = stackalloc byte[1];
-        typeByte[0] = type;
-        BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(4, 4), Crc32C.Compute(typeByte, bytes));
-        frame[8] = type;
-        bytes.CopyTo(frame.AsSpan(FrameHeaderSize));
-
         lock (_gate)
         {
             if (_discardTailOnFirstAppend)
@@ -128,6 +158,9 @@ internal sealed class WalFile : IDisposable
                 _discardTailOnFirstAppend = false;
             }
 
+            byte[] frame = _cipher is null
+                ? BuildFrame(type, bytes)
+                : BuildSealedFrame(_cipher, _stream!.Position, _generation, type, bytes);
             _stream!.Write(frame);
             _dirty = true;
             switch (_durability)
@@ -156,6 +189,70 @@ internal sealed class WalFile : IDisposable
                     break;
             }
         }
+    }
+
+    private static byte[] BuildFrame(byte type, ReadOnlySpan<byte> payload)
+    {
+        var frame = new byte[FrameHeaderSize + payload.Length];
+        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(0, 4), payload.Length);
+        Span<byte> typeByte = stackalloc byte[1];
+        typeByte[0] = type;
+        BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(4, 4), Crc32C.Compute(typeByte, payload));
+        frame[8] = type;
+        payload.CopyTo(frame.AsSpan(FrameHeaderSize));
+        return frame;
+    }
+
+    /// <summary>
+    /// Builds an encrypted frame: the usual header with type <see cref="SealedRecordType"/>, then a
+    /// random nonce and the AES-GCM seal of <c>(type || payload)</c>, bound to the frame's offset
+    /// and the log's generation. The CRC32C covers the stored bytes, so torn-tail detection is the
+    /// same as for plaintext frames.
+    /// </summary>
+    private static byte[] BuildSealedFrame(FileCipher cipher, long offset, ulong generation, byte type, ReadOnlySpan<byte> payload)
+    {
+        int storedLength = payload.Length + SealOverhead;
+        var frame = new byte[FrameHeaderSize + storedLength];
+        var plaintext = new byte[payload.Length + 1];
+        plaintext[0] = type;
+        payload.CopyTo(plaintext.AsSpan(1));
+
+        Span<byte> nonce = frame.AsSpan(FrameHeaderSize, FileCipher.NonceSize);
+        FileCipher.RandomNonce(nonce);
+        cipher.Seal(nonce, plaintext, FrameAssociatedData(offset, generation), frame.AsSpan(FrameHeaderSize + FileCipher.NonceSize));
+        CryptographicOperations.ZeroMemory(plaintext);
+
+        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(0, 4), storedLength);
+        frame[8] = SealedRecordType;
+        BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(4, 4), Crc32C.Compute(frame.AsSpan(8)));
+        return frame;
+    }
+
+    /// <summary>Associated data of an encrypted frame: its offset in the file and the log generation.</summary>
+    private static byte[] FrameAssociatedData(long offset, ulong generation)
+    {
+        var data = new byte[16];
+        BinaryPrimitives.WriteInt64LittleEndian(data, offset);
+        BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(8), generation);
+        return data;
+    }
+
+    /// <summary>Decrypts a CRC-valid frame of an encrypted log; a frame that fails authentication is malformed.</summary>
+    private static WalRecord Unseal(FileCipher cipher, long offset, ulong generation, byte type, byte[] stored)
+    {
+        if (type != SealedRecordType || stored.Length < SealOverhead)
+        {
+            throw new InvalidDataException($"record type {type} is not a sealed record of an encrypted log");
+        }
+
+        byte[]? plaintext = cipher.TryOpen(
+            stored.AsSpan(0, FileCipher.NonceSize), stored.AsSpan(FileCipher.NonceSize), FrameAssociatedData(offset, generation));
+        if (plaintext is null)
+        {
+            throw new InvalidDataException("record failed authentication");
+        }
+
+        return new WalRecord(plaintext[0], plaintext.AsMemory(1));
     }
 
     /// <summary>Flushes pending records according to the configured durability mode.</summary>
@@ -207,7 +304,12 @@ internal sealed class WalFile : IDisposable
             Span<byte> prefix = stackalloc byte[12];
             stream.Seek(0, SeekOrigin.Begin);
             stream.ReadExactly(prefix);
-            headerSize = BinaryPrimitives.ReadUInt32LittleEndian(prefix[8..]) == 1 ? HeaderSizeV1 : HeaderSize;
+            headerSize = BinaryPrimitives.ReadUInt32LittleEndian(prefix[8..]) switch
+            {
+                1 => HeaderSizeV1,
+                EncryptedVersion => EncryptedHeaderSize,
+                _ => HeaderSize,
+            };
         }
 
         SecureErase.Overwrite(stream, Math.Min(headerSize, length), length);
@@ -249,11 +351,47 @@ internal sealed class WalFile : IDisposable
             _dirty = false;
             _stream!.Dispose();
             _stream = null;
+            _cipher?.Dispose();
+            _cipher = null;
             _disposed = true;
         }
     }
 
-    private void WriteHeader(ulong generation) => _stream!.Write(BuildHeader(generation));
+    /// <summary>
+    /// Writes a fresh header. An encrypted log draws a new salt, so every log instance (after each
+    /// checkpoint) has its own file key and the random frame nonces never meet an older key.
+    /// </summary>
+    private void WriteHeader(ulong generation)
+    {
+        _cipher?.Dispose();
+        _cipher = null;
+        _generation = generation;
+        if (_encryption is null)
+        {
+            _stream!.Write(BuildHeader(generation));
+            return;
+        }
+
+        EncryptionHeader encryptionHeader = EncryptionHeader.Create(_encryption);
+        _stream!.Write(BuildEncryptedHeader(generation, encryptionHeader));
+        _cipher = encryptionHeader.CreateCipher(_encryption, FilePurpose.Wal);
+    }
+
+    /// <summary>
+    /// Builds a version-3 header: magic, version, reserved, generation, the encryption header,
+    /// CRC32C of bytes [0,76).
+    /// </summary>
+    internal static byte[] BuildEncryptedHeader(ulong generation, EncryptionHeader encryption)
+    {
+        var header = new byte[EncryptedHeaderSize];
+        Magic.CopyTo(header, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8, 4), EncryptedVersion);
+        BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(16, 8), generation);
+        encryption.Write(header.AsSpan(EncryptionHeaderOffset));
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            header.AsSpan(EncryptedHeaderChecksumOffset, 4), Crc32C.Compute(header.AsSpan(0, EncryptedHeaderChecksumOffset)));
+        return header;
+    }
 
     /// <summary>Builds a version-2 header: magic, version, reserved, generation, CRC32C of bytes [0,24).</summary>
     internal static byte[] BuildHeader(ulong generation)
@@ -271,12 +409,21 @@ internal sealed class WalFile : IDisposable
     /// <paramref name="checkpointGeneration"/>. Strict recovery throws on damage without touching
     /// the file; salvage copies the damaged log to <c>&lt;wal&gt;.corrupt</c> before keeping the prefix.
     /// </summary>
+    /// <remarks>
+    /// An encrypted log (version 3) must match <paramref name="encryption"/>; a missing, wrong or
+    /// unexpected key is <see cref="FaroEncryptionException"/> in both modes. A stale log is ignored
+    /// before its key is checked (after a key change it is still under the old key), and a log too
+    /// short for its header holds no record. Frames are checked by CRC32C first, so a torn tail is
+    /// classified exactly as in a plaintext log; a CRC-valid frame that fails authentication is a
+    /// malformed record (docs/design/encryption-at-rest.md, "Torn tail and damage").
+    /// </remarks>
     internal static WalReplay Scan(
         string path,
         CheckpointRecovery recovery,
         CorruptionReport report,
         ulong checkpointGeneration,
-        Action<WalRecord> apply)
+        Action<WalRecord> apply,
+        FaroEncryption? encryption = null)
     {
         if (!File.Exists(path) || new FileInfo(path).Length == 0)
         {
@@ -285,9 +432,9 @@ internal sealed class WalFile : IDisposable
 
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         long fileLength = stream.Length;
-        Span<byte> header = stackalloc byte[(int)Math.Min(HeaderSize, fileLength)];
+        Span<byte> header = stackalloc byte[(int)Math.Min(EncryptedHeaderSize, fileLength)];
         stream.ReadExactly(header);
-        int headerSize = ReadHeader(header, out ulong generation);
+        int headerSize = ReadHeader(header, out ulong generation, out EncryptionHeader? encryptionHeader);
         if (headerSize == 0)
         {
             // Shorter than any header: a crash while the header itself was being written (new
@@ -344,13 +491,26 @@ internal sealed class WalFile : IDisposable
             return new WalReplay(0, ResetRequired: true);
         }
 
+        if (encryptionHeader is not null)
+        {
+            encryptionHeader.Verify(encryption, path);
+        }
+        else if (encryption is not null)
+        {
+            throw new FaroEncryptionException(
+                FaroEncryptionError.NotEncrypted,
+                $"WAL '{path}' is not encrypted; open the database without FaroOptions.Encryption");
+        }
+
+        using FileCipher? cipher = encryptionHeader?.CreateCipher(encryption!, FilePurpose.Wal);
+        int maxPayload = cipher is null ? MaxRecordBytes : MaxRecordBytes + SealOverhead;
         long offset = headerSize;
         Span<byte> frame = stackalloc byte[FrameHeaderSize];
         while (fileLength - offset >= FrameHeaderSize)
         {
             stream.Position = offset;
             stream.ReadExactly(frame);
-            int length = FrameLength(frame, fileLength - offset);
+            int length = FrameLength(frame, fileLength - offset, maxPayload);
             if (length == 0)
             {
                 break;
@@ -366,7 +526,9 @@ internal sealed class WalFile : IDisposable
 
             try
             {
-                apply(new WalRecord(frame[8], payload));
+                apply(cipher is null
+                    ? new WalRecord(frame[8], payload)
+                    : Unseal(cipher, offset, generation, frame[8], payload));
             }
             catch (InvalidDataException error)
             {
@@ -378,7 +540,7 @@ internal sealed class WalFile : IDisposable
                 }
 
                 PreserveCopy(path);
-                return new WalReplay(offset, ResetRequired: false);
+                return new WalReplay(offset, ResetRequired: false, Encryption: encryptionHeader);
             }
 
             offset += FrameHeaderSize + (long)length;
@@ -386,7 +548,7 @@ internal sealed class WalFile : IDisposable
 
         if (offset != fileLength)
         {
-            long? next = FindNextValidFrame(stream, offset + 1);
+            long? next = FindNextValidFrame(stream, offset + 1, cipher is not null);
             if (next != -1)
             {
                 string detail = next.HasValue ? $"a valid record follows at offset {next}"
@@ -408,13 +570,18 @@ internal sealed class WalFile : IDisposable
             }
         }
 
-        return new WalReplay(offset, ResetRequired: false);
+        return new WalReplay(offset, ResetRequired: false, Encryption: encryptionHeader);
     }
 
-    /// <summary>Returns the header size (16 for version 1, 32 for version 2), 0 when the file is shorter than a header, or -1 when it is invalid.</summary>
-    private static int ReadHeader(ReadOnlySpan<byte> bytes, out ulong generation)
+    /// <summary>
+    /// Returns the header size (16 for version 1, 32 for version 2, 80 for version 3), 0 when the
+    /// file is shorter than its header, or -1 when it is invalid. A version-3 header also yields
+    /// its encryption header.
+    /// </summary>
+    private static int ReadHeader(ReadOnlySpan<byte> bytes, out ulong generation, out EncryptionHeader? encryption)
     {
         generation = 0;
+        encryption = null;
         if (bytes.Length < HeaderSizeV1)
         {
             return 0;
@@ -432,6 +599,24 @@ internal sealed class WalFile : IDisposable
             return BinaryPrimitives.ReadUInt32LittleEndian(bytes[12..]) == Crc32C.Compute(bytes[..12])
                 ? HeaderSizeV1
                 : -1;
+        }
+
+        if (version == EncryptedVersion)
+        {
+            if (bytes.Length < EncryptedHeaderSize)
+            {
+                return 0;
+            }
+
+            if (BinaryPrimitives.ReadUInt32LittleEndian(bytes[EncryptedHeaderChecksumOffset..]) !=
+                Crc32C.Compute(bytes[..EncryptedHeaderChecksumOffset]))
+            {
+                return -1;
+            }
+
+            generation = BinaryPrimitives.ReadUInt64LittleEndian(bytes[16..]);
+            encryption = EncryptionHeader.Read(bytes[EncryptionHeaderOffset..]);
+            return EncryptedHeaderSize;
         }
 
         if (version != CurrentVersion)
@@ -453,18 +638,20 @@ internal sealed class WalFile : IDisposable
         return HeaderSize;
     }
 
-    private static int FrameLength(ReadOnlySpan<byte> header, long remaining)
+    private static int FrameLength(ReadOnlySpan<byte> header, long remaining, int maxPayload)
     {
         int length = BinaryPrimitives.ReadInt32LittleEndian(header);
-        return length > 0 && length <= MaxRecordBytes && length <= remaining - FrameHeaderSize ? length : 0;
+        return length > 0 && length <= maxPayload && length <= remaining - FrameHeaderSize ? length : 0;
     }
 
     /// <summary>
     /// Returns the next checksummed frame, -1 when none is found, or null when the checksum work
     /// limit prevents classifying the tail safely. A frame can precede another damaged frame.
+    /// An encrypted log only holds sealed frames, so only that type is a candidate there.
     /// </summary>
-    private static long? FindNextValidFrame(FileStream stream, long from)
+    private static long? FindNextValidFrame(FileStream stream, long from, bool encrypted)
     {
+        int maxPayload = encrypted ? MaxRecordBytes + SealOverhead : MaxRecordBytes;
         const int BlockSize = 64 * 1024;
         long fileLength = stream.Length;
         long remaining = fileLength - from;
@@ -480,13 +667,13 @@ internal sealed class WalFile : IDisposable
             for (int i = 0; i < candidates; i++)
             {
                 ReadOnlySpan<byte> header = block.AsSpan(i, FrameHeaderSize);
-                if (header[8] is < 1 or > 4)
+                if (encrypted ? header[8] != SealedRecordType : header[8] is < 1 or > 4)
                 {
                     continue;
                 }
 
                 long offset = start + i;
-                int length = FrameLength(header, fileLength - offset);
+                int length = FrameLength(header, fileLength - offset, maxPayload);
                 if (length == 0)
                 {
                     continue;

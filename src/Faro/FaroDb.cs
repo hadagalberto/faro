@@ -91,8 +91,8 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         }
 
         string walPath = path! + WalFile.Suffix;
-        WalReplay replay = WalFile.Scan(walPath, options.Recovery, _recoveryReport, _generation, Replay);
-        _wal = new WalFile(walPath, options.Durability, replay, _generation, options.TruncateTornTail);
+        WalReplay replay = WalFile.Scan(walPath, options.Recovery, _recoveryReport, _generation, Replay, _encryption);
+        _wal = new WalFile(walPath, options.Durability, replay, _generation, options.TruncateTornTail, _encryption);
 
         // An encrypted checkpoint holds ciphertext, so its vectors were decrypted into arrays by
         // Checkpoint.Read and are never mapped (docs/design/encryption-at-rest.md).

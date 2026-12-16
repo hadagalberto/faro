@@ -10,23 +10,23 @@ internal static class FaroVectorDataMapping
 {
     public static Distance ToDistance(string? distanceFunction, string collectionName)
     {
+        // HammingDistance is not mapped: the abstractions define it as the number of differing
+        // dimensions, while Faro's Hamming metric compares the sign bits of float vectors.
         return distanceFunction switch
         {
             null or "" or DistanceFunction.CosineSimilarity or DistanceFunction.CosineDistance => Distance.Cosine,
             DistanceFunction.DotProductSimilarity or DistanceFunction.NegativeDotProductSimilarity => Distance.DotProduct,
             DistanceFunction.EuclideanDistance or DistanceFunction.EuclideanSquaredDistance => Distance.Euclidean,
-            DistanceFunction.HammingDistance => Distance.Hamming,
             _ => throw Unsupported(collectionName, $"distance function '{distanceFunction}'"),
         };
     }
 
-    public static string DefaultDistanceFunction(Distance distance) => distance switch
+    public static string DefaultDistanceFunction(Distance distance, string collectionName) => distance switch
     {
         Distance.Cosine => DistanceFunction.CosineSimilarity,
         Distance.DotProduct => DistanceFunction.DotProductSimilarity,
         Distance.Euclidean => DistanceFunction.EuclideanDistance,
-        Distance.Hamming => DistanceFunction.HammingDistance,
-        _ => throw new ArgumentOutOfRangeException(nameof(distance)),
+        _ => throw Unsupported(collectionName, $"distance '{distance}' through Microsoft.Extensions.VectorData"),
     };
 
     /// <summary>Whether a score coming from Faro grows with relevance for the declared metric.</summary>
@@ -73,7 +73,7 @@ internal static class FaroVectorDataMapping
     public static FieldKind FieldKindFor(Type type)
     {
         Type t = Nullable.GetUnderlyingType(type) ?? type;
-        if (t == typeof(string))
+        if (t == typeof(string) || t == typeof(Guid))
         {
             return FieldKind.Keyword;
         }
@@ -83,7 +83,7 @@ internal static class FaroVectorDataMapping
             return FieldKind.Bool;
         }
 
-        if (FaroModelBuilder.IsNumeric(t))
+        if (IsNumericLike(t))
         {
             return FieldKind.Numeric;
         }
@@ -96,16 +96,47 @@ internal static class FaroVectorDataMapping
         throw new NotSupportedException($"payload field type '{type}' has no Faro field kind");
     }
 
+    /// <summary>
+    /// Whether values of <paramref name="type"/> are indexed as numbers: the numeric types, plus
+    /// dates and times as their tick or day counts so that ranges keep their order.
+    /// </summary>
+    public static bool IsNumericLike(Type type)
+    {
+        Type t = Nullable.GetUnderlyingType(type) ?? type;
+        return FaroModelBuilder.IsNumeric(t) ||
+               t == typeof(DateTime) || t == typeof(DateTimeOffset) ||
+               t == typeof(DateOnly) || t == typeof(TimeOnly);
+    }
+
+    /// <summary>
+    /// The numeric index value of a stored or filter value. <see cref="DateTime"/> and
+    /// <see cref="TimeOnly"/> map to their ticks, <see cref="DateTimeOffset"/> to its UTC ticks and
+    /// <see cref="DateOnly"/> to its day number. Numeric fields are doubles, so ticks are exact to
+    /// about 13 microseconds for present-day dates.
+    /// </summary>
+    public static double ToNumber(object? value) => value switch
+    {
+        null => 0d,
+        DateTime dateTime => dateTime.Ticks,
+        DateTimeOffset dateTimeOffset => dateTimeOffset.UtcTicks,
+        DateOnly date => date.DayNumber,
+        TimeOnly time => time.Ticks,
+        _ => Convert.ToDouble(value, CultureInfo.InvariantCulture),
+    };
+
+    /// <summary>The keyword index value of a stored or filter value (strings, Guids and keys).</summary>
+    public static string ToKeyword(object? value) => value switch
+    {
+        null => string.Empty,
+        string text => text,
+        Guid guid => guid.ToString("D", CultureInfo.InvariantCulture),
+        IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
+        _ => value.ToString() ?? string.Empty,
+    };
+
     public static string FieldName(PropertyModel property) =>
         string.IsNullOrWhiteSpace(property.StorageName) ? property.ModelName : property.StorageName;
 
-    public static double AsNumber(object? value) =>
-        Convert.ToDouble(value ?? 0d, CultureInfo.InvariantCulture);
-
-    public static VectorStoreException Unsupported(string collectionName, string detail) =>
-        new($"Faro does not support {detail} (collection '{collectionName}')")
-        {
-            VectorStoreSystemName = "faro",
-            CollectionName = collectionName,
-        };
+    public static NotSupportedException Unsupported(string collectionName, string detail) =>
+        new($"Faro does not support {detail} (collection '{collectionName}')");
 }

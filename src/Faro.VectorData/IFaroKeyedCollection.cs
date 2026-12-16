@@ -3,21 +3,21 @@ using Faro.Filtering;
 namespace Faro.VectorData;
 
 /// <summary>Key-shape-independent view over a Faro collection used by the connector.</summary>
-internal interface IFaroKeyedCollection<TKey, TRecord>
+internal interface IFaroKeyedCollection<TKey>
     where TKey : notnull
-    where TRecord : class
 {
-    string Name { get; }
+    /// <summary>Whether this is still the collection <paramref name="db"/> has open under its name.</summary>
+    bool IsCurrent(FaroDb db);
 
-    bool TryGet(TKey key, out TRecord? record);
+    bool TryGet(TKey key, out FaroStoredRecord? record);
 
-    IReadOnlyList<(TKey Key, TRecord Record)> GetByFilter(Filter filter, int top);
+    IReadOnlyList<(TKey Key, FaroStoredRecord Record)> GetByFilter(Filter filter, int top);
 
     bool Delete(TKey key);
 
-    void Upsert(TKey key, float[] vector, TRecord record);
+    void Upsert(TKey key, float[] vector, FaroStoredRecord record);
 
-    void UpsertBatch(IEnumerable<(TKey Key, float[] Vector, TRecord Record)> items);
+    void UpsertBatch(IEnumerable<(TKey Key, float[] Vector, FaroStoredRecord Record)> items);
 
     SearchHit<TKey>[] Search(float[] query, int top, Filter? filter);
 

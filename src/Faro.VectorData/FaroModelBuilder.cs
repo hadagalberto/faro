@@ -9,11 +9,11 @@ namespace Faro.VectorData;
 /// </summary>
 internal sealed class FaroModelBuilder : CollectionModelBuilder
 {
-    private const string SupportedDataTypes =
-        "string, bool, byte, sbyte, short, ushort, int, uint, long, ulong, float, double, decimal and collections of string";
+    private const string SupportedKeyTypes = "int, long, Guid and string";
 
-    private const string SupportedVectorTypes =
-        "float[], IReadOnlyList<float>, IEnumerable<float>, ReadOnlyMemory<float> and Embedding<float>";
+    private const string SupportedDataTypes =
+        "string, bool, byte, sbyte, short, ushort, int, uint, long, ulong, float, double, decimal, Guid, " +
+        "DateTime, DateTimeOffset, DateOnly, TimeOnly and collections of string";
 
     public FaroModelBuilder()
         : base(new CollectionModelBuildingOptions
@@ -28,32 +28,46 @@ internal sealed class FaroModelBuilder : CollectionModelBuilder
     protected override bool IsDataPropertyTypeValid(Type type, out string supportedTypes)
     {
         supportedTypes = SupportedDataTypes;
-        return IsNumeric(type) ||
-               type == typeof(string) ||
-               type == typeof(bool) ||
-               (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Nullable<>) &&
-                IsDataPropertyTypeValid(type.GetGenericArguments()[0], out _)) ||
-               IsStringCollection(type);
+        Type t = Nullable.GetUnderlyingType(type) ?? type;
+        return IsNumeric(t) ||
+               t == typeof(string) ||
+               t == typeof(bool) ||
+               t == typeof(Guid) ||
+               t == typeof(DateTime) ||
+               t == typeof(DateTimeOffset) ||
+               t == typeof(DateOnly) ||
+               t == typeof(TimeOnly) ||
+               IsStringCollection(t);
     }
 
     protected override bool IsVectorPropertyTypeValid(Type type, out string supportedTypes)
     {
-        supportedTypes = SupportedVectorTypes;
-        if (type == typeof(float[]) || type == typeof(ReadOnlyMemory<float>) || type == typeof(Memory<float>) ||
-            type == typeof(IEnumerable<float>) || type == typeof(IReadOnlyList<float>) || type == typeof(IList<float>))
+        supportedTypes = FaroVectorConverter.SupportedVectorTypes;
+        Type t = Nullable.GetUnderlyingType(type) ?? type;
+        if (t == typeof(float[]) || t == typeof(ReadOnlyMemory<float>) || t == typeof(Memory<float>) ||
+            t == typeof(IEnumerable<float>) || t == typeof(IReadOnlyList<float>) || t == typeof(IList<float>))
         {
             return true;
         }
 
-        if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Embedding<>))
+        if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(Embedding<>))
         {
-            return type.GetGenericArguments()[0] == typeof(float);
+            return t.GetGenericArguments()[0] == typeof(float);
         }
 
-        return type == typeof(Microsoft.Extensions.AI.Embedding);
+        return t == typeof(Microsoft.Extensions.AI.Embedding);
     }
 
-    protected override bool SupportsKeyAutoGeneration(Type keyPropertyType) => false;
+    protected override void ValidateKeyProperty(KeyPropertyModel keyProperty)
+    {
+        base.ValidateKeyProperty(keyProperty);
+        Type t = keyProperty.Type;
+        if (t != typeof(int) && t != typeof(long) && t != typeof(Guid) && t != typeof(string))
+        {
+            throw new NotSupportedException(
+                $"Property '{keyProperty.ModelName}' has unsupported key type '{t.Name}'. Faro keys must be one of: {SupportedKeyTypes}.");
+        }
+    }
 
     internal static bool IsNumeric(Type type)
     {

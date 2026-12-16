@@ -31,6 +31,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Faro.CrashWorker", "tests\F
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Faro.AnnCompare", "benchmarks\Faro.AnnCompare\Faro.AnnCompare.csproj", "{4268CAB4-B285-4246-9801-DDB9AA1990B0}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Faro.VectorData.ConformanceTests", "tests\Faro.VectorData.ConformanceTests\Faro.VectorData.ConformanceTests.csproj", "{587D4BD1-5582-41DA-A75F-C3B1002E7F7C}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -161,6 +163,18 @@ Global
 		{4268CAB4-B285-4246-9801-DDB9AA1990B0}.Release|x64.Build.0 = Release|Any CPU
 		{4268CAB4-B285-4246-9801-DDB9AA1990B0}.Release|x86.ActiveCfg = Release|Any CPU
 		{4268CAB4-B285-4246-9801-DDB9AA1990B0}.Release|x86.Build.0 = Release|Any CPU
+		{587D4BD1-5582-41DA-A75F-C3B1002E7F7C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{587D4BD1-5582-41DA-A75F-C3B1002E7F7C}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{587D4BD1-5582-41DA-A75F-C3B1002E7F7C}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{587D4BD1-5582-41DA-A75F-C3B1002E7F7C}.Debug|x64.Build.0 = Debug|Any CPU
+		{587D4BD1-5582-41DA-A75F-C3B1002E7F7C}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{587D4BD1-5582-41DA-A75F-C3B1002E7F7C}.Debug|x86.Build.0 = Debug|Any CPU
+		{587D4BD1-5582-41DA-A75F-C3B1002E7F7C}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{587D4BD1-5582-41DA-A75F-C3B1002E7F7C}.Release|Any CPU.Build.0 = Release|Any CPU
+		{587D4BD1-5582-41DA-A75F-C3B1002E7F7C}.Release|x64.ActiveCfg = Release|Any CPU
+		{587D4BD1-5582-41DA-A75F-C3B1002E7F7C}.Release|x64.Build.0 = Release|Any CPU
+		{587D4BD1-5582-41DA-A75F-C3B1002E7F7C}.Release|x86.ActiveCfg = Release|Any CPU
+		{587D4BD1-5582-41DA-A75F-C3B1002E7F7C}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -176,5 +190,6 @@ Global
 		{D748394B-F668-4919-9A2F-D071C047C1AA} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{502C26A5-76DF-4BBA-9605-CDF5B97B032F} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{4268CAB4-B285-4246-9801-DDB9AA1990B0} = {66320409-64EC-F7C5-3DEF-65E7510DAAD1}
+		{587D4BD1-5582-41DA-A75F-C3B1002E7F7C} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 	EndGlobalSection
 EndGlobal

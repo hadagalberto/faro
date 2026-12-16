@@ -33,6 +33,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
     private WalFile? _wal;
     private readonly CorruptionReport _recoveryReport = new();
     private ulong _generation;
+    private FaroEncryption? _encryption;
     private FileStream? _lock;
     private bool _disposed;
 
@@ -41,6 +42,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         Path = path;
         IsInMemory = inMemory;
         Options = options;
+        _encryption = inMemory ? null : options.Encryption;
 
         if (inMemory)
         {
@@ -78,7 +80,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
     private void Load(string path, FaroOptions options)
     {
         Faro.Persistence.Checkpoint.RecoverInterruptedPurge(path!);
-        CheckpointData checkpoint = Faro.Persistence.Checkpoint.Read(path!, options.Recovery, _recoveryReport);
+        CheckpointData checkpoint = Faro.Persistence.Checkpoint.Read(path!, options.Recovery, _recoveryReport, _encryption);
         _generation = checkpoint.Generation;
         foreach ((int id, CollectionDefinition definition) in checkpoint.Definitions)
         {
@@ -92,7 +94,9 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         WalReplay replay = WalFile.Scan(walPath, options.Recovery, _recoveryReport, _generation, Replay);
         _wal = new WalFile(walPath, options.Durability, replay, _generation, options.TruncateTornTail);
 
-        if (File.Exists(path!) && new FileInfo(path!).Length > 0)
+        // An encrypted checkpoint holds ciphertext, so its vectors were decrypted into arrays by
+        // Checkpoint.Read and are never mapped (docs/design/encryption-at-rest.md).
+        if (_encryption is null && File.Exists(path!) && new FileInfo(path!).Length > 0)
         {
             _mapped = new MappedVectorRegion(path!);
             _vectorOffsets = Faro.Persistence.Checkpoint.ReadVectorOffsets(
@@ -167,6 +171,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
             Durability = options?.Durability ?? Durability.Batched,
             TruncateTornTail = options?.TruncateTornTail ?? true,
             Recovery = CheckpointRecovery.Salvage,
+            Encryption = options?.Encryption,
         };
         FaroDb db = Open(path, recoveryOptions);
         report = db.RecoveryReport;
@@ -483,7 +488,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                         // Windows requires the previous mapping to be closed before replacement.
                         _mapped?.Dispose();
                         _mapped = null;
-                    }, keepReplaced: erase);
+                    }, keepReplaced: erase, encryption: _encryption);
                 }
                 catch when (hadMapping && _mapped is null)
                 {
@@ -493,9 +498,13 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                 }
 
                 _generation = generation;
-                _vectorOffsets = Faro.Persistence.Checkpoint.ReadVectorOffsets(
-                    Path!, Options.Recovery, _recoveryReport);
-                RebindCheckpoint(collections);
+                if (_encryption is null)
+                {
+                    _vectorOffsets = Faro.Persistence.Checkpoint.ReadVectorOffsets(
+                        Path!, Options.Recovery, _recoveryReport);
+                    RebindCheckpoint(collections);
+                }
+
                 TestHooks.AfterCheckpointRename?.Invoke();
                 if (erase)
                 {

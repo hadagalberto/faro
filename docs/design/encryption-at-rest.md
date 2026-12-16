@@ -159,6 +159,6 @@ Protected: someone who reads or copies the files at rest (backups, disks, snapsh
 ## Plan
 
 1. Design (this document) and the internal primitives: `FaroEncryption`, key derivation, key check, AEAD seal/open, the encryption header, `FaroEncryptionException`. Unit tests: round trip, wrong key, tampering, nonce uniqueness, known-answer vectors that pin the derivation. *(implemented)*
-2. Encrypted checkpoints (version 3 header, encrypted page table and pages, no memory map).
+2. Encrypted checkpoints (version 3 header, encrypted page table and pages, no memory map). *(implemented)*
 3. Encrypted WAL (version 3 header and sealed frames) with recovery, torn-tail, mismatch and crash tests; the public option.
 4. `Rekey`, documentation (README, file format, changelog) and raw-file scans that prove no plaintext sentinel reaches the disk.

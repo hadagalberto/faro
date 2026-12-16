@@ -275,6 +275,12 @@ Open replays the WAL. An incomplete record at the very end (a crash during an ap
 
 Vector pages of the checkpoint are memory-mapped; vectors added after the last checkpoint are held in arrays. Reopen loads the stored graph instead of rebuilding it, then adds the reciprocal links the WAL does not record and re-links nodes that deletes left unreachable. The graph after a reopen is therefore not always identical to the one in memory before it, and approximate (HNSW) results can differ slightly between the two sessions; exact `FlatIndex` results do not. The full byte layout is documented in [docs/file-format.md](docs/file-format.md). A checkpoint takes the database write lock, so searches and writes from other threads are safe during it: they wait until it finishes.
 
+### Erasing deleted data (LGPD / GDPR)
+
+`Delete` hides a record at once, but its bytes stay in the WAL and the current checkpoint until the next checkpoint. When a record must really leave the disk, for example to honour an erasure request under the LGPD or the GDPR, call `db.Purge()` (or `await db.PurgeAsync()`) after the deletes. It writes a checkpoint that carries no deleted data, then overwrites the previous checkpoint, any temporary file left by an earlier crash and the WAL with zeros, flushes them, and only then deletes or truncates them. After it returns, no Faro file holds the vector, key, payload or full-text terms of a record deleted, overwritten by an `Upsert` or dropped with its collection before the call. A crash during `Purge` never brings erased data back or loses committed data; call it again after reopening. A plain `Checkpoint()` also drops deleted records from the files, but releases the old blocks without overwriting them.
+
+What a library cannot reach: SSDs and flash remap writes (wear levelling), copy-on-write file systems (Btrfs, ZFS, APFS) never overwrite in place, and snapshots, backups, swap and hibernation files keep their own copies. Encrypt the volume (BitLocker, LUKS, FileVault) for those, and delete `.wal.corrupt` salvage copies yourself. Details: [docs/design/secure-delete.md](docs/design/secure-delete.md).
+
 ## Distances
 
 | Metric | API | Ordering | Notes |

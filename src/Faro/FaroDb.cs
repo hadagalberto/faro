@@ -77,6 +77,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
 
     private void Load(string path, FaroOptions options)
     {
+        Faro.Persistence.Checkpoint.RecoverInterruptedPurge(path!);
         CheckpointData checkpoint = Faro.Persistence.Checkpoint.Read(path!, options.Recovery, _recoveryReport);
         _generation = checkpoint.Generation;
         foreach ((int id, CollectionDefinition definition) in checkpoint.Definitions)
@@ -402,26 +403,29 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Erases deleted data from the database files: writes a checkpoint, then overwrites the
-    /// write-ahead log with zeros before releasing it. Use it after deleting personal data to
+    /// replaced checkpoint and the write-ahead log with zeros before releasing them. Use it after deleting personal data to
     /// honour an erasure request (LGPD art. 18, GDPR art. 17).
     /// </summary>
     /// <remarks>
     /// <para>
     /// After this method returns, no file Faro manages for the database (<c>path</c>,
-    /// <c>path.wal</c>) contains the vector, key, payload or full-text bytes of any record that was
+    /// <c>path.wal</c>, <c>path.tmp</c>) contains the vector, key, payload or full-text bytes of any record that was
     /// deleted with <c>Delete</c>, replaced by an <c>Upsert</c> on the same key, or dropped with
     /// <see cref="DeleteCollection"/> before the call. A crash during the call never brings those
     /// bytes back and never loses a committed live record.
     /// </para>
     /// <para>
-    /// The log's blocks are overwritten in place and flushed before the log is truncated. Faro
+    /// The previous checkpoint, a temporary file left by an earlier crash and the log are
+    /// overwritten in place and flushed before Faro deletes or truncates them. If the process dies
+    /// during the call, the next open finishes erasing the previous checkpoint; call
+    /// <see cref="Purge"/> again after reopening to cover the rest. Faro
     /// cannot reach copies that the storage keeps on its own: SSD wear levelling, copy-on-write
     /// file systems, snapshots and backups. Use encryption at rest for those, and see
     /// <c>docs/design/secure-delete.md</c> for the full list of limits. Salvage copies
     /// (<c>path.wal.corrupt</c>) are never touched.
     /// </para>
     /// <para>
-    /// Costs one checkpoint plus one write of the log's size. In-memory databases have no files,
+    /// Costs one checkpoint plus one write of the previous checkpoint's and the log's size. In-memory databases have no files,
     /// so the call returns immediately.
     /// </para>
     /// </remarks>
@@ -479,7 +483,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                         // Windows requires the previous mapping to be closed before replacement.
                         _mapped?.Dispose();
                         _mapped = null;
-                    });
+                    }, keepReplaced: erase);
                 }
                 catch when (hadMapping && _mapped is null)
                 {
@@ -495,7 +499,9 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                 TestHooks.AfterCheckpointRename?.Invoke();
                 if (erase)
                 {
-                    // Every record is now in the installed checkpoint, so the log's bytes can go.
+                    // Every record is now in the installed checkpoint, so the replaced checkpoint
+                    // and the log's bytes can go.
+                    Faro.Persistence.Checkpoint.EraseReplaced(Path!);
                     _wal.OverwriteRecords();
                     TestHooks.AfterWalOverwrite?.Invoke(Path!);
                 }
@@ -786,5 +792,11 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         /// log is reset. Receives the database path so concurrent tests can ignore other databases.
         /// </summary>
         internal static Action<string>? AfterWalOverwrite { get; set; }
+
+        /// <summary>
+        /// Runs during <see cref="Purge"/> after the replaced checkpoint was overwritten and before
+        /// it is deleted. Receives the database path.
+        /// </summary>
+        internal static Action<string>? AfterReplacedCheckpointOverwrite { get; set; }
     }
 }

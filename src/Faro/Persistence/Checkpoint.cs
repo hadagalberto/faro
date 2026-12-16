@@ -53,14 +53,32 @@ internal static class Checkpoint
     private const byte PageText = 5;
     private static readonly byte[] Magic = "FARO"u8.ToArray();
 
+    /// <summary>
+    /// Suffix of the name the previous checkpoint keeps while <see cref="FaroDb.Purge"/> overwrites
+    /// it (docs/design/secure-delete.md). A file with this name is never needed for recovery.
+    /// </summary>
+    internal const string ReplacedSuffix = ".purge";
+
     /// <summary>Writes a new checkpoint file and atomically installs it.</summary>
+    /// <param name="path">Path of the main database file.</param>
+    /// <param name="databaseId">Database id stored in the header.</param>
+    /// <param name="generation">Generation of the new checkpoint.</param>
+    /// <param name="collections">Committed state of every collection.</param>
+    /// <param name="textSnapshots">BM25 snapshots by collection id.</param>
+    /// <param name="beforeRename">Runs after the new file is durable and before it is installed.</param>
+    /// <param name="keepReplaced">
+    /// Install with <c>File.Replace</c> so the previous checkpoint
+    /// stays reachable as <c>path + <see cref="ReplacedSuffix"/></c> for <see cref="EraseReplaced"/>,
+    /// and overwrite a leftover temporary file before reusing its name.
+    /// </param>
     internal static void Write(
         string path,
         ulong databaseId,
         ulong generation,
         CollectionState[] collections,
         IReadOnlyDictionary<int, Bm25Snapshot> textSnapshots,
-        Action beforeRename)
+        Action beforeRename,
+        bool keepReplaced = false)
     {
         var pages = new List<(byte Kind, int CollectionId, byte[] Data)>();
         foreach (CollectionState collection in collections)
@@ -149,6 +167,13 @@ internal static class Checkpoint
         }
 
         string temporary = path + ".tmp";
+        if (keepReplaced && File.Exists(temporary))
+        {
+            // A crash during an earlier checkpoint left a partial copy of the database here.
+            // FileMode.Create would only truncate it and release its blocks unchanged.
+            EraseFile(temporary);
+        }
+
         using (var stream = new FileStream(
             temporary, FileMode.Create, FileAccess.ReadWrite, FileShare.None,
             bufferSize: 64 * 1024, FileOptions.SequentialScan))
@@ -178,7 +203,102 @@ internal static class Checkpoint
         }
 
         beforeRename();
-        File.Move(temporary, path, overwrite: true);
+        string replaced = path + ReplacedSuffix;
+        if (!keepReplaced || !File.Exists(path))
+        {
+            File.Move(temporary, path, overwrite: true);
+            return;
+        }
+
+        // A replace that failed earlier in this process can leave the name behind, possibly as a
+        // hard link to the live file; clear it the way open does before reusing it.
+        RecoverInterruptedPurge(path);
+
+        try
+        {
+            // path always names a complete checkpoint: Windows renames the old file to
+            // `replaced`; .NET on Unix hard-links it there and then renames the new file over
+            // path. Either way the old blocks stay reachable under `replaced` to be overwritten.
+            File.Replace(temporary, path, replaced, ignoreMetadataErrors: true);
+        }
+        catch when (!File.Exists(path) && File.Exists(replaced))
+        {
+            // Windows' ReplaceFile can fail after moving the old file aside. Put it back so
+            // path and the unchanged WAL still describe the database.
+            File.Move(replaced, path);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Overwrites the checkpoint that <see cref="Write"/> replaced with zeros, flushes it and
+    /// deletes it. Does nothing when there is none (no earlier checkpoint).
+    /// </summary>
+    internal static void EraseReplaced(string path)
+    {
+        string replaced = path + ReplacedSuffix;
+        if (File.Exists(replaced))
+        {
+            EraseFile(replaced, () => FaroDb.TestHooks.AfterReplacedCheckpointOverwrite?.Invoke(path));
+        }
+    }
+
+    /// <summary>
+    /// Cleans up after a purge that was interrupted between installing a checkpoint and erasing
+    /// the one it replaced. Runs on open, before the checkpoint is read.
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item>No file at <paramref name="path"/>: Windows' ReplaceFile stopped after moving the old
+    /// checkpoint aside. The old checkpoint and the WAL still match, so it is moved back.</item>
+    /// <item>Same header as <paramref name="path"/>: on Unix the crash came between the hard link
+    /// and the rename, so both names are the live file (or an identical copy). Only the extra name
+    /// is removed; writing zeros through it would destroy the live checkpoint.</item>
+    /// <item>Different header: the leftover is the replaced checkpoint. It is overwritten and
+    /// deleted, which is what the interrupted purge was about to do.</item>
+    /// </list>
+    /// </remarks>
+    internal static void RecoverInterruptedPurge(string path)
+    {
+        string replaced = path + ReplacedSuffix;
+        if (!File.Exists(replaced))
+        {
+            return;
+        }
+
+        if (!File.Exists(path))
+        {
+            File.Move(replaced, path);
+            return;
+        }
+
+        if (ReadPrefix(path, HeaderSize).AsSpan().SequenceEqual(ReadPrefix(replaced, HeaderSize)))
+        {
+            File.Delete(replaced);
+            return;
+        }
+
+        EraseFile(replaced);
+    }
+
+    /// <summary>Overwrites a whole file with zeros, flushes it to the device and deletes it.</summary>
+    private static void EraseFile(string file, Action? afterOverwrite = null)
+    {
+        using (var stream = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            SecureErase.Overwrite(stream, 0, stream.Length);
+        }
+
+        afterOverwrite?.Invoke();
+        File.Delete(file);
+    }
+
+    private static byte[] ReadPrefix(string file, int length)
+    {
+        using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var bytes = new byte[(int)Math.Min(length, stream.Length)];
+        stream.ReadExactly(bytes);
+        return bytes;
     }
 
     /// <summary>Validated header fields and the raw page table.</summary>

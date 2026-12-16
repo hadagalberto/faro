@@ -10,7 +10,7 @@ Improvement round of 2026-12; the item-by-item status is in [docs/IMPROVEMENTS-2
 
 ### Added
 
-- `FaroDb.Purge()` and `PurgeAsync()` erase deleted data from the database files: a checkpoint (which no longer carries deleted records), then the write-ahead log is overwritten with zeros and flushed before it is truncated, so its released blocks do not keep the deleted vectors, keys and payloads. A crash part-way leaves a stale log that the next open ignores. See [docs/design/secure-delete.md](docs/design/secure-delete.md) for the contract and the storage-level limits.
+- `FaroDb.Purge()` and `PurgeAsync()` erase deleted data from the database files: a checkpoint (which no longer carries deleted records), then the previous checkpoint, a temporary checkpoint left by an earlier crash and the write-ahead log are overwritten with zeros and flushed before they are deleted or truncated, so their released blocks do not keep the deleted vectors, keys and payloads. Open finishes an interrupted purge (`<path>.purge` leftover) and overwrites a stale log before resetting it. See [docs/design/secure-delete.md](docs/design/secure-delete.md) for the contract and the storage-level limits.
 - `FaroDb` takes an exclusive lock on `<path>.lock`; opening a database that is already open (in this or another process) throws `FaroDatabaseLockedException` (an `IOException`).
 - `FaroDb.CollectionNames` lists every persisted collection after a reopen, including collections not yet opened with `GetOrCreateCollection`.
 - Collections without a payload schema: `CollectionOptions.Schema` and `FullTextField` are optional, for vector-only use.

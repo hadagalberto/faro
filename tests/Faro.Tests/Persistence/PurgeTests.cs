@@ -135,6 +135,229 @@ public class PurgeTests : PersistenceTestBase
     }
 
     [Fact]
+    public void Purge_OverwritesTheReplacedCheckpointBeforeDeletingIt()
+    {
+        string path = DbPath();
+        string replaced = path + Faro.Persistence.Checkpoint.ReplacedSuffix;
+        byte[]? overwritten = null;
+        FaroDb.TestHooks.AfterReplacedCheckpointOverwrite = p =>
+        {
+            if (p == path)
+            {
+                overwritten = RawFileScan.ReadShared(replaced);
+            }
+        };
+
+        try
+        {
+            using var db = FaroDb.Open(path);
+            FaroDbCollection<string, Doc> docs = Populate(db);
+            db.Checkpoint();
+            long previousLength = new FileInfo(path).Length;
+            Assert.True(docs.Delete(SentinelKey));
+
+            db.Purge();
+
+            Assert.NotNull(overwritten);
+            Assert.Equal(previousLength, overwritten!.Length);
+            Assert.True(overwritten.AsSpan().IndexOfAnyExcept((byte)0) < 0, "every byte of the replaced checkpoint is zero");
+            Assert.False(File.Exists(replaced));
+            AssertNoSentinel();
+            AssertLive(docs);
+        }
+        finally
+        {
+            FaroDb.TestHooks.AfterReplacedCheckpointOverwrite = null;
+        }
+    }
+
+    [Fact]
+    public void Purge_CrashAfterTheCheckpointOverwrite_IsFinishedByTheNextOpen()
+    {
+        string path = DbPath();
+        string replaced = path + Faro.Persistence.Checkpoint.ReplacedSuffix;
+        FaroDb.TestHooks.AfterReplacedCheckpointOverwrite = p =>
+        {
+            if (p == path)
+            {
+                throw new IOException("simulated crash after overwriting the replaced checkpoint");
+            }
+        };
+
+        try
+        {
+            using var db = FaroDb.Open(path);
+            FaroDbCollection<string, Doc> docs = Populate(db);
+            db.Checkpoint();
+            docs.Upsert("live-after", OneHot(12), MakeDoc(12));
+            docs.Upsert(SentinelKey, SentinelVector, SentinelDoc()); // the log holds it too now
+            Assert.True(docs.Delete(SentinelKey));
+            Assert.Throws<IOException>(db.Purge);
+        }
+        finally
+        {
+            FaroDb.TestHooks.AfterReplacedCheckpointOverwrite = null;
+        }
+
+        // The log was not overwritten yet: it still holds the sentinel's upsert frame, under a
+        // generation older than the installed checkpoint.
+        Assert.True(File.Exists(replaced));
+        Assert.Contains("db.faro.wal", RawFileScan.FilesContaining(Root, RawFileScan.Bytes(SentinelTenant)));
+
+        using (var reopened = FaroDb.Open(path))
+        {
+            Assert.Equal(RecoveryIssueKind.StaleLog, Assert.Single(reopened.RecoveryReport.Issues).Kind);
+            FaroDbCollection<string, Doc> docs = reopened.GetOrCreateCollection<string, Doc>("docs", Options());
+            AssertLive(docs);
+            Assert.True(docs.ContainsKey("live-after"));
+        }
+
+        Assert.False(File.Exists(replaced));
+        AssertNoSentinel();
+    }
+
+    [Fact]
+    public void Open_AfterACrashBetweenReplaceAndErase_ErasesTheReplacedCheckpoint()
+    {
+        string path = DbPath();
+        string replaced = path + Faro.Persistence.Checkpoint.ReplacedSuffix;
+        string saved = System.IO.Path.Combine(Root, "saved-checkpoint");
+        using (var db = FaroDb.Open(path))
+        {
+            FaroDbCollection<string, Doc> docs = Populate(db);
+            db.Checkpoint();
+            File.Copy(path, saved);
+            Assert.True(docs.Delete(SentinelKey));
+            db.Purge();
+        }
+
+        // The state a crash right after File.Replace leaves: the old checkpoint under the
+        // replaced name, next to the new one.
+        File.Move(saved, replaced);
+        Assert.Contains("db.faro.purge", RawFileScan.FilesContaining(Root, RawFileScan.Bytes(SentinelVector)));
+
+        using (var reopened = FaroDb.Open(path))
+        {
+            Assert.False(reopened.RecoveryReport.HasIssues);
+            AssertLive(reopened.GetOrCreateCollection<string, Doc>("docs", Options()));
+        }
+
+        Assert.False(File.Exists(replaced));
+        AssertNoSentinel();
+    }
+
+    [Fact]
+    public void Open_WithTheReplacedNameLinkedToTheLiveCheckpoint_KeepsTheLiveCheckpoint()
+    {
+        string path = DbPath();
+        string replaced = path + Faro.Persistence.Checkpoint.ReplacedSuffix;
+        using (var db = FaroDb.Open(path))
+        {
+            FaroDbCollection<string, Doc> docs = Populate(db);
+            Assert.True(docs.Delete(SentinelKey));
+            db.Purge();
+        }
+
+        // On Unix a crash between the hard link and the rename leaves both names on the live
+        // file. A symbolic link reproduces "writing through this name changes the live file";
+        // Windows needs privileges for those, so it gets an identical copy instead.
+        if (OperatingSystem.IsWindows())
+        {
+            File.Copy(path, replaced);
+        }
+        else
+        {
+            File.CreateSymbolicLink(replaced, path);
+        }
+
+        using (var reopened = FaroDb.Open(path))
+        {
+            Assert.False(reopened.RecoveryReport.HasIssues);
+            AssertLive(reopened.GetOrCreateCollection<string, Doc>("docs", Options()));
+        }
+
+        Assert.False(File.Exists(replaced));
+        using var again = FaroDb.Open(path);
+        AssertLive(again.GetOrCreateCollection<string, Doc>("docs", Options()));
+    }
+
+    [Fact]
+    public void Open_WhenOnlyTheReplacedCheckpointExists_MovesItBack()
+    {
+        string path = DbPath();
+        string replaced = path + Faro.Persistence.Checkpoint.ReplacedSuffix;
+        using (var db = FaroDb.Open(path))
+        {
+            FaroDbCollection<string, Doc> docs = Populate(db);
+            db.Checkpoint();
+            docs.Upsert("live-after", OneHot(12), MakeDoc(12));
+        }
+
+        // Windows' ReplaceFile can stop after moving the old checkpoint aside; the WAL still
+        // belongs to that checkpoint.
+        File.Move(path, replaced);
+
+        using (var reopened = FaroDb.Open(path))
+        {
+            Assert.False(reopened.RecoveryReport.HasIssues);
+            FaroDbCollection<string, Doc> docs = reopened.GetOrCreateCollection<string, Doc>("docs", Options());
+            Assert.True(docs.ContainsKey(SentinelKey));
+            Assert.True(docs.ContainsKey("live-after"));
+            Assert.Equal(10, docs.Count);
+        }
+
+        Assert.False(File.Exists(replaced));
+        Assert.True(File.Exists(path));
+    }
+
+    [Fact]
+    public void Purge_ErasesATemporaryCheckpointLeftByACrash()
+    {
+        string path = DbPath();
+        string temporary = path + ".tmp";
+        using var db = FaroDb.Open(path);
+        FaroDbCollection<string, Doc> docs = Populate(db);
+        db.Checkpoint();
+        File.Copy(path, temporary); // a partial checkpoint that a crash left behind
+        Assert.True(docs.Delete(SentinelKey));
+        Assert.Contains("db.faro.tmp", RawFileScan.FilesContaining(Root, RawFileScan.Bytes(SentinelKey)));
+
+        db.Purge();
+
+        Assert.False(File.Exists(temporary));
+        AssertNoSentinel();
+    }
+
+    [Fact]
+    public void Open_WithAStaleLog_DropsItsRecordsFromTheFiles()
+    {
+        string path = DbPath();
+        string walPath = path + WalFile.Suffix;
+        string saved = System.IO.Path.Combine(Root, "saved-log");
+        using (var db = FaroDb.Open(path))
+        {
+            FaroDbCollection<string, Doc> docs = Populate(db);
+            db.Flush();
+            File.Copy(walPath, saved);
+            Assert.True(docs.Delete(SentinelKey));
+            db.Purge();
+        }
+
+        // A crash between installing the checkpoint and resetting the log leaves the old log.
+        File.Move(saved, walPath, overwrite: true);
+        Assert.Contains("db.faro.wal", RawFileScan.FilesContaining(Root, RawFileScan.Bytes(SentinelKey)));
+
+        using (var reopened = FaroDb.Open(path))
+        {
+            Assert.Equal(RecoveryIssueKind.StaleLog, Assert.Single(reopened.RecoveryReport.Issues).Kind);
+            AssertLive(reopened.GetOrCreateCollection<string, Doc>("docs", Options()));
+        }
+
+        Assert.Equal(WalFile.HeaderSize, new FileInfo(walPath).Length);
+        AssertNoSentinel();
+    }
+
+    [Fact]
     public async Task PurgeAsync_ErasesDeletedRecords()
     {
         string path = DbPath();
@@ -177,10 +400,15 @@ public class PurgeTests : PersistenceTestBase
             docs.Upsert($"live-{i}", OneHot(i), MakeDoc(i));
         }
 
+        docs.Upsert(SentinelKey, SentinelVector, SentinelDoc());
+        return docs;
+    }
+
+    private static Doc SentinelDoc()
+    {
         Doc sentinel = MakeDoc(5);
         sentinel.Tenant = SentinelTenant;
-        docs.Upsert(SentinelKey, SentinelVector, sentinel);
-        return docs;
+        return sentinel;
     }
 
     private static void AssertLive(FaroDbCollection<string, Doc> docs)

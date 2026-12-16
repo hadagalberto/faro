@@ -142,7 +142,7 @@ public class PurgeTests : PersistenceTestBase
         {
             FaroDbCollection<string, Doc> docs = Populate(db);
             Assert.True(docs.Delete(SentinelKey));
-            await db.PurgeAsync();
+            await db.PurgeAsync(TestContext.Current.CancellationToken);
             AssertNoSentinel();
         }
 

@@ -18,7 +18,7 @@ namespace Faro;
 /// alive while any database opened with it is open.
 /// </para>
 /// </remarks>
-internal sealed class FaroEncryption : IDisposable
+public sealed class FaroEncryption : IDisposable
 {
     /// <summary>Length of the key in bytes (256 bits).</summary>
     public const int KeySize = 32;

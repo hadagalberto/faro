@@ -1,7 +1,7 @@
 namespace Faro;
 
 /// <summary>Why a database could not be opened or written with the encryption settings given.</summary>
-internal enum FaroEncryptionError
+public enum FaroEncryptionError
 {
     /// <summary>The file is encrypted and no key was supplied.</summary>
     KeyRequired = 0,
@@ -21,7 +21,7 @@ internal enum FaroEncryptionError
 /// a key for a file that is not encrypted, or an unknown cipher. It is not damage, so it is never
 /// a <see cref="Persistence.FaroCorruptionException"/> and salvage recovery does not skip it.
 /// </summary>
-internal sealed class FaroEncryptionException : IOException
+public sealed class FaroEncryptionException : IOException
 {
     /// <summary>Creates the error for <paramref name="error"/> with a message naming the file.</summary>
     public FaroEncryptionException(FaroEncryptionError error, string message)

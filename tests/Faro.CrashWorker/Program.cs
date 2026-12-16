@@ -14,9 +14,13 @@ using Faro.Payload;
 //                                                   acknowledged key, until the parent kills it
 //   <db path> <durability> 0 hold-open              open the database, print "ready", wait for a
 //                                                   line on stdin, then dispose and exit 0
+//   <db path> <durability> <stage> purge-crash      checkpoint a sentinel record, delete it, then
+//                                                   crash inside Purge at <stage>: 0 after the
+//                                                   rename, 1 after overwriting the replaced
+//                                                   checkpoint, 2 after overwriting the WAL
 if (args.Length < 3)
 {
-    throw new ArgumentException("expected: <db path> <durability> <record count> [batch|single|checkpoint-crash|upsert-forever|hold-open]");
+    throw new ArgumentException("expected: <db path> <durability> <record count> [batch|single|checkpoint-crash|upsert-forever|hold-open|purge-crash]");
 }
 
 string path = args[0];
@@ -79,6 +83,38 @@ switch (mode)
         }
     }
 
+    case "purge-crash":
+    {
+        // Secure delete (docs/design/secure-delete.md): the sentinel sits in the checkpoint that
+        // Purge replaces and in the WAL it overwrites when the process dies.
+        FaroDbCollection<string, WorkerDoc> docs = db.GetOrCreateCollection<string, WorkerDoc>("docs", WorkerOptions.Create());
+        for (int i = 0; i < 8; i++)
+        {
+            docs.Upsert($"live-{i}", WorkerOptions.Vector(i), WorkerOptions.Doc(i));
+        }
+
+        docs.Upsert(WorkerOptions.SentinelKey, WorkerOptions.SentinelVector(), WorkerOptions.SentinelDoc());
+        db.Checkpoint();
+        docs.Upsert(WorkerOptions.SentinelKey, WorkerOptions.SentinelVector(), WorkerOptions.SentinelDoc());
+        docs.Delete(WorkerOptions.SentinelKey);
+        db.Flush();
+        switch (count)
+        {
+            case 0:
+                FaroDb.TestHooks.AfterCheckpointRename = () => Environment.FailFast("faro-crash-purge-stage-0");
+                break;
+            case 1:
+                FaroDb.TestHooks.AfterReplacedCheckpointOverwrite = _ => Environment.FailFast("faro-crash-purge-stage-1");
+                break;
+            default:
+                FaroDb.TestHooks.AfterWalOverwrite = _ => Environment.FailFast("faro-crash-purge-stage-2");
+                break;
+        }
+
+        db.Purge();
+        throw new InvalidOperationException("the purge hook did not fire");
+    }
+
     case "hold-open":
     {
         // Improvement item 12c: a second process must not be able to open the same database.
@@ -120,6 +156,14 @@ internal static class WorkerOptions
     }
 
     internal static WorkerDoc Doc(int i) => new() { Tenant = "acme", Year = 2020 + i, Text = "gato" };
+
+    internal const string SentinelKey = "worker-key-sentinel-9e4d";
+
+    internal const string SentinelTenant = "worker-tenant-sentinel-0b6f";
+
+    internal static float[] SentinelVector() => Enumerable.Range(0, 16).Select(i => 31337.5f + i).ToArray();
+
+    internal static WorkerDoc SentinelDoc() => new() { Tenant = SentinelTenant, Year = 1999, Text = "gato" };
 }
 
 internal sealed class WorkerDoc

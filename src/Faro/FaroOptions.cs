@@ -23,4 +23,12 @@ public sealed class FaroOptions
     /// load everything that is still valid and inspect <see cref="FaroDb.RecoveryReport"/>.
     /// </summary>
     public CheckpointRecovery Recovery { get; set; } = CheckpointRecovery.Fail;
+
+    /// <summary>
+    /// The key for encryption at rest, or <see langword="null"/> (the default) for an unencrypted
+    /// database. An encrypted database must be opened with the key it was written with; a wrong or
+    /// missing key, or a key for an unencrypted file, raises <see cref="FaroEncryptionException"/>.
+    /// See <c>docs/design/encryption-at-rest.md</c>.
+    /// </summary>
+    internal FaroEncryption? Encryption { get; set; }
 }

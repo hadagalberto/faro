@@ -46,6 +46,13 @@ internal static class Checkpoint
     private const int Alignment = 64;
     private const uint Version = 2;
     private const uint VersionWithoutTableChecksum = 1;
+
+    /// <summary>Encrypted checkpoints (docs/design/encryption-at-rest.md); unencrypted files stay version 2.</summary>
+    private const uint VersionEncrypted = 3;
+    private const int EncryptionHeaderOffset = 68;
+    private const int EncryptionChecksumOffset = EncryptionHeaderOffset + EncryptionHeader.Size;
+    private const uint TableNonceDomain = 1;
+    private const uint PageNonceDomain = 2;
     private const byte PageCollectionDef = 1;
     private const byte PageVector = 2;
     private const byte PageGraph = 3;
@@ -71,6 +78,10 @@ internal static class Checkpoint
     /// stays reachable as <c>path + <see cref="ReplacedSuffix"/></c> for <see cref="EraseReplaced"/>,
     /// and overwrite a leftover temporary file before reusing its name.
     /// </param>
+    /// <param name="encryption">
+    /// When set, the page table and every page are sealed with AES-256-GCM under a key derived from
+    /// a fresh salt, and the file is written as format version 3.
+    /// </param>
     internal static void Write(
         string path,
         ulong databaseId,
@@ -78,7 +89,8 @@ internal static class Checkpoint
         CollectionState[] collections,
         IReadOnlyDictionary<int, Bm25Snapshot> textSnapshots,
         Action beforeRename,
-        bool keepReplaced = false)
+        bool keepReplaced = false,
+        FaroEncryption? encryption = null)
     {
         var pages = new List<(byte Kind, int CollectionId, byte[] Data)>();
         foreach (CollectionState collection in collections)
@@ -148,8 +160,24 @@ internal static class Checkpoint
             pages.Add((PageText, id, text.ToArray()));
         }
 
+        EncryptionHeader? encryptionHeader = encryption is null ? null : EncryptionHeader.Create(encryption);
+        using FileCipher? cipher = encryptionHeader?.CreateCipher(encryption!, FilePurpose.Checkpoint);
+        if (cipher is not null)
+        {
+            // Sealed pages are 16 bytes longer; the table below records the stored length and the
+            // CRC32C of the stored bytes, so damage is still found before any decryption.
+            var nonce = new byte[FileCipher.NonceSize];
+            for (int i = 0; i < pages.Count; i++)
+            {
+                (byte kind, int collectionId, byte[] data) = pages[i];
+                FileCipher.CounterNonce(PageNonceDomain, (ulong)i, nonce);
+                pages[i] = (kind, collectionId, cipher.Seal(nonce, data, PageAssociatedData(kind, collectionId, i, generation)));
+            }
+        }
+
         long pageTableOffset = HeaderSize;
-        long dataOffset = Align(HeaderSize + (long)pages.Count * PageRecordSize);
+        long storedTableLength = (long)pages.Count * PageRecordSize + (cipher is null ? 0 : FileCipher.TagSize);
+        long dataOffset = Align(HeaderSize + storedTableLength);
         var table = new byte[(long)pages.Count * PageRecordSize];
         var layout = new List<(byte[] Data, long Offset, int Length)>();
         long cursor = dataOffset;
@@ -178,20 +206,39 @@ internal static class Checkpoint
             temporary, FileMode.Create, FileAccess.ReadWrite, FileShare.None,
             bufferSize: 64 * 1024, FileOptions.SequentialScan))
         {
+            byte[] storedTable = table;
+            if (cipher is not null)
+            {
+                var nonce = new byte[FileCipher.NonceSize];
+                FileCipher.CounterNonce(TableNonceDomain, 0, nonce);
+                storedTable = cipher.Seal(
+                    nonce, table, TableAssociatedData(generation, (uint)pages.Count, (uint)collections.Length));
+            }
+
             var header = new byte[HeaderSize];
             Magic.CopyTo(header, 0);
-            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(4, 4), Version);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(4, 4), cipher is null ? Version : VersionEncrypted);
             BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8, 4), HeaderSize);
-            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(12, 4), Crc32C.Compute(table));
-            BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(16, 8), databaseId);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(12, 4), Crc32C.Compute(storedTable));
+
+            // The database id hashes the collection definitions (names included), so an encrypted
+            // file stores zero: a guessed collection name must not be confirmable from the header.
+            BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(16, 8), cipher is null ? databaseId : 0);
             BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(24, 8), generation);
             BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(32, 8), (ulong)pageTableOffset);
             BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(40, 4), (uint)pages.Count);
             BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(44, 4), (uint)collections.Length);
             BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(64, 4), Crc32C.Compute(header.AsSpan(0, 64)));
+            if (encryptionHeader is not null)
+            {
+                encryptionHeader.Write(header.AsSpan(EncryptionHeaderOffset));
+                BinaryPrimitives.WriteUInt32LittleEndian(
+                    header.AsSpan(EncryptionChecksumOffset, 4),
+                    Crc32C.Compute(header.AsSpan(EncryptionHeaderOffset, EncryptionHeader.Size)));
+            }
 
             stream.Write(header);
-            stream.Write(table);
+            stream.Write(storedTable);
             foreach ((byte[] data, long offset, int length) in layout)
             {
                 stream.Seek(offset, SeekOrigin.Begin);
@@ -301,15 +348,19 @@ internal static class Checkpoint
         return bytes;
     }
 
-    /// <summary>Validated header fields and the raw page table.</summary>
-    private sealed class Layout
+    /// <summary>Validated header fields, the decrypted page table and, for version 3, the file's cipher.</summary>
+    private sealed class Layout : IDisposable
     {
         internal ulong DatabaseId { get; init; }
         internal ulong Generation { get; init; }
         internal int CollectionCount { get; init; }
         internal long TableOffset { get; init; }
+        internal long StoredTableLength { get; init; }
         internal byte[] Table { get; init; } = [];
+        internal FileCipher? Cipher { get; init; }
         internal int PageCount => Table.Length / PageRecordSize;
+
+        public void Dispose() => Cipher?.Dispose();
     }
 
     /// <summary>
@@ -318,8 +369,15 @@ internal static class Checkpoint
     /// match is corruption: strict recovery throws, salvage reports it and continues with the
     /// structural checks of <see cref="Read"/> as the only safety net.
     /// </summary>
+    /// <remarks>
+    /// Version 3 (encrypted): the key is checked before anything else is read, and a key problem
+    /// is <see cref="FaroEncryptionException"/> in both recovery modes. The stored table is checked
+    /// against its CRC32C, then decrypted; a table that fails either check cannot locate any page,
+    /// so salvage reports it and continues with an empty table.
+    /// </remarks>
     private static Layout ReadLayout(
-        FileStream stream, long fileLength, CheckpointRecovery recovery, CorruptionReport report)
+        FileStream stream, long fileLength, CheckpointRecovery recovery, CorruptionReport report,
+        FaroEncryption? encryption, string path)
     {
         if (fileLength < HeaderSize)
         {
@@ -329,42 +387,120 @@ internal static class Checkpoint
         byte[] header = ReadRange(stream, 0, HeaderSize, fileLength, "checkpoint header");
         uint version = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(4, 4));
         if (!header.AsSpan(0, Magic.Length).SequenceEqual(Magic) ||
-            (version != Version && version != VersionWithoutTableChecksum) ||
+            (version != Version && version != VersionWithoutTableChecksum && version != VersionEncrypted) ||
             BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(8, 4)) != HeaderSize ||
             BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(64, 4)) != Crc32C.Compute(header.AsSpan(0, 64)))
         {
             throw new InvalidDataException("not a supported Faro checkpoint (bad header or version)");
         }
 
+        bool encrypted = version == VersionEncrypted;
+        EncryptionHeader? encryptionHeader = null;
+        if (encrypted)
+        {
+            if (BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(EncryptionChecksumOffset, 4)) !=
+                Crc32C.Compute(header.AsSpan(EncryptionHeaderOffset, EncryptionHeader.Size)))
+            {
+                throw new InvalidDataException("not a supported Faro checkpoint (bad encryption header checksum)");
+            }
+
+            encryptionHeader = EncryptionHeader.Read(header.AsSpan(EncryptionHeaderOffset));
+            encryptionHeader.Verify(encryption, path);
+        }
+        else if (encryption is not null)
+        {
+            throw new FaroEncryptionException(
+                FaroEncryptionError.NotEncrypted,
+                $"'{path}' is not encrypted; open it without FaroOptions.Encryption");
+        }
+
         long tableOffset = BinaryPrimitives.ReadInt64LittleEndian(header.AsSpan(32, 8));
         long pageCount64 = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(40, 4));
-        if (tableOffset < HeaderSize || tableOffset > fileLength ||
-            pageCount64 > (fileLength - tableOffset) / PageRecordSize ||
-            pageCount64 * PageRecordSize > int.MaxValue)
+        uint collectionCount = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(44, 4));
+        int tagBytes = encrypted ? FileCipher.TagSize : 0;
+        if (tableOffset < HeaderSize || tableOffset > fileLength - tagBytes ||
+            pageCount64 > (fileLength - tableOffset - tagBytes) / PageRecordSize ||
+            pageCount64 * PageRecordSize > int.MaxValue - FileCipher.TagSize)
         {
             // A page table larger than 2 GB is reachable only from a forged header. Fail as an
             // invalid table rather than letting checked arithmetic surface as OverflowException.
             throw new InvalidDataException("invalid checkpoint page table");
         }
 
-        int tableBytes = (int)(pageCount64 * PageRecordSize);
-        byte[] table = ReadRange(stream, tableOffset, tableBytes, fileLength, "page table");
-        if (version == Version &&
-            BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(12, 4)) != Crc32C.Compute(table))
+        int storedTableBytes = (int)(pageCount64 * PageRecordSize) + tagBytes;
+        byte[] table = ReadRange(stream, tableOffset, storedTableBytes, fileLength, "page table");
+        bool tableIntact = version == VersionWithoutTableChecksum ||
+            BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(12, 4)) == Crc32C.Compute(table);
+        if (!tableIntact)
         {
             // Improvement item 2: the page-table entries (kind, collection id, offset, length,
             // page CRC) used to be trusted blindly; one flipped kind byte dropped a collection.
-            Corrupt(0, -1, tableOffset, tableBytes, "page table checksum mismatch", recovery, report);
+            Corrupt(0, -1, tableOffset, storedTableBytes, "page table checksum mismatch", recovery, report);
+        }
+
+        ulong generation = version == VersionWithoutTableChecksum ? 0 : BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(24, 8));
+        FileCipher? cipher = null;
+        if (encryptionHeader is not null)
+        {
+            cipher = encryptionHeader.CreateCipher(encryption!, FilePurpose.Checkpoint);
+            try
+            {
+                var nonce = new byte[FileCipher.NonceSize];
+                FileCipher.CounterNonce(TableNonceDomain, 0, nonce);
+                byte[]? opened = tableIntact
+                    ? cipher.TryOpen(nonce, table, TableAssociatedData(generation, (uint)pageCount64, collectionCount))
+                    : null;
+                if (opened is null && tableIntact)
+                {
+                    Corrupt(0, -1, tableOffset, storedTableBytes, "page table failed authentication", recovery, report);
+                }
+
+                table = opened ?? [];
+                if (opened is null)
+                {
+                    // Salvage: without the table no page can be located, and the declared
+                    // collection count must not be reported as a second problem.
+                    collectionCount = 0;
+                }
+            }
+            catch
+            {
+                cipher.Dispose();
+                throw;
+            }
         }
 
         return new Layout
         {
             DatabaseId = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(16, 8)),
-            Generation = version == Version ? BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(24, 8)) : 0,
-            CollectionCount = (int)Math.Min(int.MaxValue, BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(44, 4))),
+            Generation = generation,
+            CollectionCount = (int)Math.Min(int.MaxValue, collectionCount),
             TableOffset = tableOffset,
+            StoredTableLength = storedTableBytes,
             Table = table,
+            Cipher = cipher,
         };
+    }
+
+    /// <summary>Associated data of the encrypted page table: generation, page count, collection count.</summary>
+    private static byte[] TableAssociatedData(ulong generation, uint pageCount, uint collectionCount)
+    {
+        var data = new byte[16];
+        BinaryPrimitives.WriteUInt64LittleEndian(data, generation);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(8), pageCount);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(12), collectionCount);
+        return data;
+    }
+
+    /// <summary>Associated data of an encrypted page: kind, collection id, page index, generation.</summary>
+    private static byte[] PageAssociatedData(byte kind, int collectionId, int index, ulong generation)
+    {
+        var data = new byte[17];
+        data[0] = kind;
+        BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(1), collectionId);
+        BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(5), index);
+        BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(9), generation);
+        return data;
     }
 
     /// <summary>Everything one collection's pages contributed while reading.</summary>
@@ -385,7 +521,13 @@ internal static class Checkpoint
     /// inconsistent is <see cref="FaroCorruptionException"/> unless salvage was explicitly
     /// requested, in which case the affected collection is skipped as a whole and reported.
     /// </summary>
-    internal static CheckpointData Read(string path, CheckpointRecovery recovery, CorruptionReport report)
+    /// <remarks>
+    /// An encrypted file (version 3) needs <paramref name="encryption"/> with the right key, and a
+    /// plaintext file must not be given one; a mismatch is <see cref="FaroEncryptionException"/>.
+    /// A CRC-valid page that fails authentication is corruption, like a page with a bad CRC.
+    /// </remarks>
+    internal static CheckpointData Read(
+        string path, CheckpointRecovery recovery, CorruptionReport report, FaroEncryption? encryption = null)
     {
         if (!File.Exists(path))
         {
@@ -395,9 +537,10 @@ internal static class Checkpoint
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
             bufferSize: 1, FileOptions.RandomAccess);
         long fileLength = stream.Length;
-        Layout layout = ReadLayout(stream, fileLength, recovery, report);
+        using Layout layout = ReadLayout(stream, fileLength, recovery, report, encryption, path);
 
         var collections = new SortedDictionary<int, CollectionPages>();
+        var nonce = new byte[FileCipher.NonceSize];
         var seenPages = new HashSet<(byte Kind, int CollectionId)>();
         for (int i = 0; i < layout.PageCount; i++)
         {
@@ -455,6 +598,23 @@ internal static class Checkpoint
                 continue;
             }
 
+            if (layout.Cipher is not null)
+            {
+                // The CRC matched, so this is not random damage: the page was altered, moved to
+                // another table entry, or relabelled with another kind or collection.
+                FileCipher.CounterNonce(PageNonceDomain, (ulong)i, nonce);
+                byte[]? plaintext = layout.Cipher.TryOpen(
+                    nonce, page, PageAssociatedData(kind, collectionId, i, layout.Generation));
+                if (plaintext is null)
+                {
+                    pages.Damaged = true;
+                    Corrupt(kind, collectionId, offset, length, "page failed authentication", recovery, report);
+                    continue;
+                }
+
+                page = plaintext;
+            }
+
             var reader = new ByteReader(page);
             try
             {
@@ -503,7 +663,7 @@ internal static class Checkpoint
 
         if (layout.CollectionCount != collections.Count)
         {
-            Corrupt(0, -1, layout.TableOffset, layout.PageCount * (long)PageRecordSize,
+            Corrupt(0, -1, layout.TableOffset, layout.StoredTableLength,
                 $"header declares {layout.CollectionCount} collection(s) but the page table references {collections.Count}",
                 recovery, report);
         }
@@ -659,7 +819,8 @@ internal static class Checkpoint
     /// <summary>
     /// Locates every stored vector blob in the checkpoint file. The returned offsets are absolute
     /// file positions and are used to index directly into the memory-mapped vector pages.
-    /// Called only after <see cref="Read"/> accepted the same file.
+    /// Called only after <see cref="Read"/> accepted the same file. An encrypted file (version 3)
+    /// is never memory-mapped, since its pages hold ciphertext, so it yields no offsets.
     /// </summary>
     internal static Dictionary<int, Dictionary<int, long>> ReadVectorOffsets(
         string path, CheckpointRecovery recovery, CorruptionReport report, IReadOnlySet<int>? collectionIds = null)
@@ -678,8 +839,16 @@ internal static class Checkpoint
             return result;
         }
 
+        var version = new byte[8];
+        stream.ReadExactly(version);
+        if (BinaryPrimitives.ReadUInt32LittleEndian(version.AsSpan(4)) == VersionEncrypted)
+        {
+            return result;
+        }
+
         // Read already reported anything wrong with this file; do not report it twice.
-        Layout layout = ReadLayout(stream, fileLength, CheckpointRecovery.Salvage, new CorruptionReport());
+        using Layout layout = ReadLayout(
+            stream, fileLength, CheckpointRecovery.Salvage, new CorruptionReport(), encryption: null, path);
         for (int i = 0; i < layout.PageCount; i++)
         {
             int entry = i * PageRecordSize;

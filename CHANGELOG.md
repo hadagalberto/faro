@@ -2,17 +2,23 @@
 
 All notable changes to Faro are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow Semantic Versioning.
 
+## [0.8.3] — 2026-12-17
+
+### Changed
+
+- The `Microsoft.Extensions.VectorData` connector is published as the `FaroDb.VectorData` package. nuget.org rejected `Faro.VectorData` (0.8.0) and `Faro.Connectors.VectorData` (0.8.1, 0.8.2) because the `Faro.` ID prefix is reserved by another owner; the release logs showed it as "already exists" because `--skip-duplicate` reports every 409 that way. Its assembly and namespace stay `Faro.VectorData`: install `FaroDb.VectorData` and keep the same code. This is the first release that includes the connector. `Faro` has no code changes.
+
 ## [0.8.2] — 2026-12-17
 
-### Fixed
+### Changed
 
-- Release workflow: each package is pushed with its own short-lived Trusted Publishing key. With a single key, nuget.org accepted `Faro` and rejected the connector with 409 Conflict, so 0.8.0 and 0.8.1 were published without it. This is the first release that includes `Faro.Connectors.VectorData`. No code changes.
+- Release workflow: each package is pushed with its own short-lived Trusted Publishing key and step. `Faro.Connectors.VectorData` was still rejected; see 0.8.3. No code changes.
 
 ## [0.8.1] — 2026-12-17
 
 ### Changed
 
-- The `Microsoft.Extensions.VectorData` connector is published as the `Faro.Connectors.VectorData` package, because the `Faro.VectorData` ID is not available on nuget.org. Its assembly and namespace stay `Faro.VectorData`, so code does not change: install `Faro.Connectors.VectorData` instead. `Faro` has no code changes.
+- The `Microsoft.Extensions.VectorData` connector is packed as `Faro.Connectors.VectorData`, because nuget.org rejected the `Faro.VectorData` ID. That ID was rejected too; see 0.8.3. `Faro` has no code changes.
 
 ## [0.8.0] — 2026-12-17
 

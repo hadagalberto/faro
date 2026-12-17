@@ -25,7 +25,7 @@
     <Copyright>Copyright &#169; Hadagalberto Junior</Copyright>
     <!-- Must equal the top version heading in CHANGELOG.md (checked by PackagingTests) and the
          release tag (checked by the release workflow). -->
-    <VersionPrefix>0.8.2</VersionPrefix>
+    <VersionPrefix>0.8.3</VersionPrefix>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/hadagalberto/faro</PackageProjectUrl>
     <PackageTags>vector database;embeddings;hnsw;simd;semantic-search;full-text-search;dotnet</PackageTags>

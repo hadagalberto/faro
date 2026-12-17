@@ -2,11 +2,16 @@
 
 **Faro** is an embedded, zero-server vector database for .NET — "SQLite for embeddings". One NuGet package, one file on disk, SIMD distance kernels, exact and approximate indexes, and a path into Semantic Kernel / Microsoft.Extensions.AI RAG pipelines. MIT licensed, targets `net8.0` and `net10.0`, and is built to be Native AOT and trimming compatible.
 
-> **Status — 0.8.0 preview, unreleased** (builds from `main` are versioned `0.8.0-preview`; nothing is on NuGet yet): Faro includes the `Microsoft.Extensions.VectorData` connector, an offline markdown RAG sample, exact/HNSW indexes, quantization with rescoring, typed payloads, filters, BM25 hybrid search, and a versioned single-file database with CRC32C WAL, torn-tail recovery, atomic checkpoints, memory mapping, in-memory mode and generic keys. 0.8.0 adds an exclusive database file lock, file format version 2 (checksummed page table, checkpoint generations), safer HNSW deletes and corruption reporting; see [CHANGELOG.md](CHANGELOG.md). See [docs/architecture.md](docs/architecture.md) and [docs/tuning.md](docs/tuning.md).
+> **Status — 0.8.0** (on NuGet as [`Faro`](https://www.nuget.org/packages/Faro) and [`Faro.VectorData`](https://www.nuget.org/packages/Faro.VectorData)): Faro includes the `Microsoft.Extensions.VectorData` connector, an offline markdown RAG sample, exact/HNSW indexes, quantization with rescoring, typed payloads, filters, BM25 hybrid search, and a versioned single-file database with CRC32C WAL, torn-tail recovery, atomic checkpoints, memory mapping, in-memory mode and generic keys. 0.8.0 adds an exclusive database file lock, file format version 2 (checksummed page table, checkpoint generations), safer HNSW deletes and corruption reporting; see [CHANGELOG.md](CHANGELOG.md). See [docs/architecture.md](docs/architecture.md) and [docs/tuning.md](docs/tuning.md).
 
 ## Install
 
-Faro is not on NuGet yet. Until the first release, build the packages from source (.NET SDK 10 required; the libraries target `net8.0` and `net10.0`):
+```bash
+dotnet add package Faro
+dotnet add package Faro.VectorData   # optional: Microsoft.Extensions.VectorData connector
+```
+
+The libraries target `net8.0` and `net10.0`. To build the packages from source instead (.NET SDK 10 required):
 
 ```bash
 git clone https://github.com/hadagalberto/faro.git
@@ -20,11 +25,11 @@ Then add them to your project from that folder:
 ```bash
 dotnet new nugetconfig   # in your project folder, if it has no nuget.config yet
 dotnet nuget add source /path/to/faro/artifacts --name faro-local --configfile nuget.config
-dotnet add package Faro --version 0.8.0-preview
-dotnet add package Faro.VectorData --version 0.8.0-preview
+dotnet add package Faro --version 0.8.0
+dotnet add package Faro.VectorData --version 0.8.0
 ```
 
-or reference the project directly with `dotnet add reference /path/to/faro/src/Faro/Faro.csproj`. Once the packages are published, `dotnet add package Faro` and `dotnet add package Faro.VectorData` will be enough.
+or reference the project directly with `dotnet add reference /path/to/faro/src/Faro/Faro.csproj`.
 
 ## Why Faro
 

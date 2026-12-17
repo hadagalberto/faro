@@ -23,10 +23,9 @@
     <Company>Hadagalberto Junior</Company>
     <Product>Faro</Product>
     <Copyright>Copyright &#169; Hadagalberto Junior</Copyright>
-    <!-- Must equal the top version heading in CHANGELOG.md (checked by PackagingTests). Builds
-         from main are previews of that version until it is released. -->
+    <!-- Must equal the top version heading in CHANGELOG.md (checked by PackagingTests) and the
+         release tag (checked by the release workflow). -->
     <VersionPrefix>0.8.0</VersionPrefix>
-    <VersionSuffix>preview</VersionSuffix>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/hadagalberto/faro</PackageProjectUrl>
     <PackageTags>vector database;embeddings;hnsw;simd;semantic-search;full-text-search;dotnet</PackageTags>

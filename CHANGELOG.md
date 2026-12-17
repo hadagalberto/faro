@@ -2,6 +2,12 @@
 
 All notable changes to Faro are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow Semantic Versioning.
 
+## [0.8.2] — 2026-12-17
+
+### Fixed
+
+- Release workflow: each package is pushed with its own short-lived Trusted Publishing key. With a single key, nuget.org accepted `Faro` and rejected the connector with 409 Conflict, so 0.8.0 and 0.8.1 were published without it. This is the first release that includes `Faro.Connectors.VectorData`. No code changes.
+
 ## [0.8.1] — 2026-12-17
 
 ### Changed

@@ -2,11 +2,16 @@
 
 **Faro** é um banco de dados vetorial embutido e sem servidor para .NET — "SQLite para embeddings". Um pacote NuGet, um arquivo em disco, kernels de distância SIMD, índices exato e aproximado (HNSW), quantização, filtros, busca híbrida e persistência crash-safe. Licença MIT, alvos `net8.0` e `net10.0`, compatível com Native AOT e trimming. Autor: Hadagalberto Junior.
 
-> **Status — 0.8.0 preview, não lançado** (builds de `main` têm a versão `0.8.0-preview`; nada foi publicado no NuGet ainda): inclui o conector `Microsoft.Extensions.VectorData`, o exemplo RAG offline com embedder determinístico local, índices Flat/HNSW, quantização com rescore, payloads tipados, filtros, BM25 híbrido, banco em arquivo único com WAL CRC32C, recuperação de write truncado, checkpoints atômicos, memória mapeada, modo in-memory, chaves genéricas, benchmark medido e documentação completa. A 0.8.0 adiciona lock exclusivo do arquivo do banco, formato de arquivo versão 2 (tabela de páginas com checksum, gerações de checkpoint), exclusões HNSW mais seguras e relatório de corrupção; veja o [CHANGELOG.md](CHANGELOG.md). Veja [docs/architecture.md](docs/architecture.md) e [docs/tuning.md](docs/tuning.md).
+> **Status — 0.8.0** (no NuGet como [`Faro`](https://www.nuget.org/packages/Faro) e [`Faro.VectorData`](https://www.nuget.org/packages/Faro.VectorData)): inclui o conector `Microsoft.Extensions.VectorData`, o exemplo RAG offline com embedder determinístico local, índices Flat/HNSW, quantização com rescore, payloads tipados, filtros, BM25 híbrido, banco em arquivo único com WAL CRC32C, recuperação de write truncado, checkpoints atômicos, memória mapeada, modo in-memory, chaves genéricas, benchmark medido e documentação completa. A 0.8.0 adiciona lock exclusivo do arquivo do banco, formato de arquivo versão 2 (tabela de páginas com checksum, gerações de checkpoint), exclusões HNSW mais seguras e relatório de corrupção; veja o [CHANGELOG.md](CHANGELOG.md). Veja [docs/architecture.md](docs/architecture.md) e [docs/tuning.md](docs/tuning.md).
 
 ## Instalação
 
-Faro ainda não está no NuGet. Até o primeiro release, gere os pacotes a partir do código-fonte (requer .NET SDK 10; as bibliotecas têm alvo `net8.0` e `net10.0`):
+```bash
+dotnet add package Faro
+dotnet add package Faro.VectorData   # opcional: conector Microsoft.Extensions.VectorData
+```
+
+As bibliotecas têm alvo `net8.0` e `net10.0`. Para gerar os pacotes a partir do código-fonte (requer .NET SDK 10):
 
 ```bash
 git clone https://github.com/hadagalberto/faro.git
@@ -20,11 +25,11 @@ Depois adicione-os ao seu projeto a partir dessa pasta:
 ```bash
 dotnet new nugetconfig   # na pasta do seu projeto, se ainda não houver nuget.config
 dotnet nuget add source /caminho/para/faro/artifacts --name faro-local --configfile nuget.config
-dotnet add package Faro --version 0.8.0-preview
-dotnet add package Faro.VectorData --version 0.8.0-preview
+dotnet add package Faro --version 0.8.0
+dotnet add package Faro.VectorData --version 0.8.0
 ```
 
-ou referencie o projeto diretamente com `dotnet add reference /caminho/para/faro/src/Faro/Faro.csproj`. Quando os pacotes forem publicados, bastará `dotnet add package Faro` e `dotnet add package Faro.VectorData`.
+ou referencie o projeto diretamente com `dotnet add reference /caminho/para/faro/src/Faro/Faro.csproj`.
 
 ## Por que Faro
 

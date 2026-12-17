@@ -2,9 +2,9 @@
 
 All notable changes to Faro are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow Semantic Versioning.
 
-## [0.8.0] — Unreleased
+## [0.8.0] — 2026-12-17
 
-Builds from `main` are versioned `0.8.0-preview` until this release is cut. Earlier milestones (0.1.0 to 0.7.0) were never published as packages.
+First release published on NuGet (`Faro` and `Faro.VectorData`). Earlier milestones (0.1.0 to 0.7.0) were never published as packages.
 
 Improvement round of 2026-12; the item-by-item status is in [docs/IMPROVEMENTS-2026-12.md](docs/IMPROVEMENTS-2026-12.md).
 
@@ -17,8 +17,9 @@ Improvement round of 2026-12; the item-by-item status is in [docs/IMPROVEMENTS-2
 - Collections without a payload schema: `CollectionOptions.Schema` and `FullTextField` are optional, for vector-only use.
 - `HnswIndex.M` and `HnswIndex.EfConstruction` expose the graph parameters in use (after a reopen, the stored ones).
 - CI: macOS and Linux ARM64 legs, a `pack` job that checks the package contents, `dotnet format --verify-no-changes`, and a nightly job with longer crash and corruption fuzzing (`FARO_CRASH_CYCLES`, `FARO_FUZZ_MULTIPLIER`).
-- Packaging: `0.8.0-preview` version, package readme, icon, symbol packages (`.snupkg`), package validation, and XML docs for `Faro.VectorData`. `global.json` pins the .NET 10 SDK band.
+- Packaging: version 0.8.0, package readme, icon, symbol packages (`.snupkg`), package validation, and XML docs for `Faro.VectorData`. `global.json` pins the .NET 10 SDK band.
 - `Faro.VectorData` runs Microsoft's VectorData conformance suite (`Microsoft.Extensions.VectorData.ConformanceTests` 11.1.0, new `tests/Faro.VectorData.ConformanceTests` project, net10.0). Data properties of type `Guid` (keyword), `DateTime`, `DateTimeOffset`, `DateOnly` and `TimeOnly` (numeric, as ticks or day numbers, so ranges work) are supported and filterable; `Guid` keys are generated for empty keys when auto-generation is on (the abstractions' default for `Guid`). Records no longer need a registered serializer: without one they are stored as JSON written from the record model (AOT-safe), and typed and dynamic collections of the same schema share their records. Declared unsupported through the suite's own mechanisms: multiple vectors per record, records without a vector, two full-text properties (hybrid fixture), null-equality filters, whole-array equality, `HammingDistance`/`ManhattanDistance` and DI extensions.
+- Release workflow (`.github/workflows/release.yml`): a `v*` tag builds, tests, packs and publishes both packages to nuget.org with NuGet Trusted Publishing, so no API key is stored in the repository.
 - `docs/IMPROVEMENTS-2026-12.md`, an independent ANN comparison harness (`benchmarks/Faro.AnnCompare`) and an ef/recall table in `docs/tuning.md`.
 
 ### Changed

@@ -1,6 +1,6 @@
 # Design: secure delete (erasing deleted records from disk)
 
-Status: implemented (tombstones, WAL, replaced and temporary checkpoint overwrite, open-time cleanup). Motivation: data-protection laws such as Brazil's LGPD (art. 16 and 18, VI) and the GDPR (art. 17) give a data subject the right to have personal data eliminated. A database that only *hides* a deleted record, while its bytes stay readable in its own files, does not meet that bar. This document lists every place where a deleted record's bytes can survive on disk in Faro 0.8.0-preview, what Faro can do about each one, what it cannot, and the contract the public API offers.
+Status: implemented (tombstones, WAL, replaced and temporary checkpoint overwrite, open-time cleanup). Motivation: data-protection laws such as Brazil's LGPD (art. 16 and 18, VI) and the GDPR (art. 17) give a data subject the right to have personal data eliminated. A database that only *hides* a deleted record, while its bytes stay readable in its own files, does not meet that bar. This document lists every place where a deleted record's bytes can survive on disk in Faro 0.8.0, what Faro can do about each one, what it cannot, and the contract the public API offers.
 
 "Record bytes" means any of: the stored vector (float32 or packed sign bits), the encoded user key, the serialized payload (UTF-8 JSON), and the full-text terms extracted from the payload. "Deleted" covers `Delete(key)`, the previous version of a record replaced by `Upsert` on the same key, and every record of a collection removed by `DeleteCollection`.
 

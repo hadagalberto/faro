@@ -15,8 +15,5 @@ public class FaroDataTypeTests(FaroDataTypeTests.Fixture fixture)
         // string[] is stored and filtered by membership (tags), but the suite filters it by
         // whole-array equality, which Faro's tag index cannot evaluate.
         public override Type[] UnsupportedDefaultTypes { get; } = [typeof(string[])];
-
-        // Null values are stored, but the payload index has no null marker to filter on.
-        public override bool IsNullFilteringSupported => false;
     }
 }

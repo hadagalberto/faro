@@ -44,6 +44,27 @@ public class PayloadSchemaTests
     }
 
     [Fact]
+    public void NullableNumericAndBoolSelectors_StoreNullValues()
+    {
+        int? year = null;
+        bool? active = null;
+        var schema = new PayloadSchema<Doc>()
+            .Numeric("year", _ => year)
+            .Bool("active", _ => active);
+
+        Assert.True(schema.Extract("year", new Doc()).IsNull);
+        Assert.True(schema.Extract("active", new Doc()).IsNull);
+        Assert.Equal(FieldKind.Numeric, schema.KindOf("year"));
+        Assert.Equal(FieldKind.Bool, schema.KindOf("active"));
+
+        year = 2024;
+        active = false;
+        Assert.Equal(2024, schema.Extract("year", new Doc()).AsNumber());
+        Assert.False(schema.Extract("year", new Doc()).IsNull);
+        Assert.False(schema.Extract("active", new Doc()).IsNull);
+    }
+
+    [Fact]
     public void DuplicateField_Throws()
     {
         var schema = new PayloadSchema<Doc>().Keyword("tenant", d => d.Tenant);

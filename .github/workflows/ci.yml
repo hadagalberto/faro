@@ -79,7 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           # package ID:assembly name (the connector's package ID differs from its assembly).
-          for pair in Faro:Faro Faro.Connectors.VectorData:Faro.VectorData; do
+          for pair in Faro:Faro FaroDb.VectorData:Faro.VectorData; do
             id=${pair%%:*}
             asm=${pair##*:}
             nupkg=$(ls artifacts/$id.[0-9]*.nupkg | grep -v snupkg)
@@ -107,7 +107,7 @@ jobs:
           printf '%s\n' '<configuration><packageSources><clear/></packageSources></configuration>' > nuget.config
           dotnet nuget add source "$feed" --name faro-local --configfile nuget.config
           dotnet add package Faro --version "$version"
-          dotnet add package Faro.Connectors.VectorData --version "$version"
+          dotnet add package FaroDb.VectorData --version "$version"
           cat > Program.cs <<'CS'
           using Faro;
           using Faro.VectorData;

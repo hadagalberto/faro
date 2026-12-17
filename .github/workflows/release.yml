@@ -1,6 +1,6 @@
 name: Release
 
-# Publishes Faro and Faro.Connectors.VectorData to nuget.org when a v* tag is pushed.
+# Publishes Faro and FaroDb.VectorData to nuget.org when a v* tag is pushed.
 # Authentication uses NuGet Trusted Publishing (GitHub OIDC): no API key is stored in the
 # repository. The nuget.org policy is bound to this file name and to the "nuget" environment.
 
@@ -70,8 +70,9 @@ jobs:
             artifacts/*.nupkg
             artifacts/*.snupkg
 
-      # Each package is pushed with its own short-lived key: with one key for both, nuget.org
-      # accepted the first package and answered 409 Conflict for the second (0.8.0 and 0.8.1).
+      # Each package is pushed with its own short-lived key and its own step, so a rejection names
+      # the package. --skip-duplicate turns every 409 into "already exists": nuget.org also answers
+      # 409 for an ID under a prefix reserved by another owner (the "Faro." prefix is).
       # Pushing a .nupkg also pushes the matching .snupkg to the symbol server.
       - name: Log in to nuget.org for Faro (Trusted Publishing)
         id: login-core
@@ -86,15 +87,15 @@ jobs:
           --source https://api.nuget.org/v3/index.json
           --skip-duplicate
 
-      - name: Log in to nuget.org for Faro.Connectors.VectorData (Trusted Publishing)
+      - name: Log in to nuget.org for FaroDb.VectorData (Trusted Publishing)
         id: login-connector
         uses: NuGet/login@v1
         with:
           user: hadagalberto
 
-      - name: Push Faro.Connectors.VectorData
+      - name: Push FaroDb.VectorData
         run: >-
-          dotnet nuget push "artifacts/Faro.Connectors.VectorData.${GITHUB_REF_NAME#v}.nupkg"
+          dotnet nuget push "artifacts/FaroDb.VectorData.${GITHUB_REF_NAME#v}.nupkg"
           --api-key "${{ steps.login-connector.outputs.NUGET_API_KEY }}"
           --source https://api.nuget.org/v3/index.json
           --skip-duplicate

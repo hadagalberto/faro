@@ -78,11 +78,14 @@ jobs:
       - name: Check package contents
         run: |
           set -euo pipefail
-          for id in Faro Faro.VectorData; do
+          # package ID:assembly name (the connector's package ID differs from its assembly).
+          for pair in Faro:Faro Faro.Connectors.VectorData:Faro.VectorData; do
+            id=${pair%%:*}
+            asm=${pair##*:}
             nupkg=$(ls artifacts/$id.[0-9]*.nupkg | grep -v snupkg)
             test -f "${nupkg%.nupkg}.snupkg" || { echo "missing symbols package for $id"; exit 1; }
             listing=$(unzip -l "$nupkg")
-            for entry in README.md icon.png lib/net8.0/$id.dll lib/net8.0/$id.xml lib/net10.0/$id.dll lib/net10.0/$id.xml; do
+            for entry in README.md icon.png lib/net8.0/$asm.dll lib/net8.0/$asm.xml lib/net10.0/$asm.dll lib/net10.0/$asm.xml; do
               grep -q " $entry\$" <<<"$listing" || { echo "$nupkg is missing $entry"; echo "$listing"; exit 1; }
             done
             echo "$nupkg: ok"
@@ -104,7 +107,7 @@ jobs:
           printf '%s\n' '<configuration><packageSources><clear/></packageSources></configuration>' > nuget.config
           dotnet nuget add source "$feed" --name faro-local --configfile nuget.config
           dotnet add package Faro --version "$version"
-          dotnet add package Faro.VectorData --version "$version"
+          dotnet add package Faro.Connectors.VectorData --version "$version"
           cat > Program.cs <<'CS'
           using Faro;
           using Faro.VectorData;

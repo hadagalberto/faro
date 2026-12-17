@@ -3,6 +3,9 @@
   <PropertyGroup>
     <Description>Faro connector for Microsoft.Extensions.VectorData &#8212; plugs Faro into Semantic Kernel / Microsoft.Extensions.AI RAG pipelines.</Description>
     <IsPackable>true</IsPackable>
+    <!-- The package ID differs from the assembly and namespace (Faro.VectorData) because the
+         Faro.VectorData ID is not available on nuget.org. -->
+    <PackageId>Faro.Connectors.VectorData</PackageId>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <EnablePackageValidation>true</EnablePackageValidation>

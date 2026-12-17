@@ -1,6 +1,6 @@
 name: Release
 
-# Publishes Faro and Faro.VectorData to nuget.org when a v* tag is pushed.
+# Publishes Faro and Faro.Connectors.VectorData to nuget.org when a v* tag is pushed.
 # Authentication uses NuGet Trusted Publishing (GitHub OIDC): no API key is stored in the
 # repository. The nuget.org policy is bound to this file name and to the "nuget" environment.
 

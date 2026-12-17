@@ -189,6 +189,84 @@ public class FilterTests
         Assert.Contains("&", text);
     }
 
+    [Fact]
+    public void IsNull_SelectsNullValuesOfEveryKind()
+    {
+        var view = new FilterIndexView(new HashSet<int> { 1, 2, 3, 4 });
+
+        var tenant = new TermIndex();
+        tenant.Add(1, FieldValue.String("acme"));
+        tenant.Add(2, FieldValue.String(string.Empty));
+        tenant.Add(3, FieldValue.String(null));
+        view.Add("tenant", tenant);
+
+        var year = new NumericIndex();
+        year.Add(1, 0);
+        year.AddNull(2);
+        view.Add("year", year);
+
+        var active = new BoolIndex();
+        active.Add(1, false);
+        active.AddNull(3);
+        view.Add("active", active);
+
+        var tags = new TermIndex();
+        tags.Add(1, FieldValue.Tags(["red"]));
+        tags.Add(2, FieldValue.Tags(null));
+        view.Add("tags", tags);
+
+        Assert.Equal([3], Ids(Filter.IsNull("tenant").Evaluate(view)));
+        Assert.Equal([1, 2, 4], Ids((!Filter.IsNull("tenant")).Evaluate(view)));
+        Assert.Equal([2], Ids(Filter.IsNull("year").Evaluate(view)));
+        Assert.Equal([3], Ids(Filter.IsNull("active").Evaluate(view)));
+        Assert.Equal([2], Ids(Filter.IsNull("tags").Evaluate(view)));
+
+        // A null value is never equal to a default: 0, false or the empty string.
+        Assert.Equal([1], Ids(Filter.Eq("year", 0).Evaluate(view)));
+        Assert.Equal([1], Ids(Filter.Eq("active", false).Evaluate(view)));
+        Assert.Equal([2], Ids(Filter.Eq("tenant", string.Empty).Evaluate(view)));
+
+        // Removing a null value forgets it.
+        tenant.Remove(3, FieldValue.String(null));
+        Assert.Empty(Filter.IsNull("tenant").Evaluate(view));
+    }
+
+    [Fact]
+    public void Matches_NullValuesFailEveryComparisonButIsNull()
+    {
+        var values = new Lookup
+        {
+            ["tenant"] = FieldValue.String(null),
+            ["year"] = FieldValue.Null(FieldKind.Numeric),
+            ["active"] = FieldValue.Null(FieldKind.Bool),
+            ["tags"] = FieldValue.Tags(null),
+        };
+
+        Assert.False(Filter.Eq("tenant", string.Empty).Matches(values));
+        Assert.False(Filter.In("tenant", string.Empty).Matches(values));
+        Assert.False(Filter.Eq("year", 0).Matches(values));
+        Assert.False(Filter.Range("year", -1, 1).Matches(values));
+        Assert.False(Filter.Eq("active", false).Matches(values));
+        Assert.False(Filter.In("tags", "red").Matches(values));
+        Assert.True((!Filter.Eq("year", 0)).Matches(values));
+
+        Assert.True(Filter.IsNull("tenant").Matches(values));
+        Assert.True(Filter.IsNull("year").Matches(values));
+        Assert.True(Filter.IsNull("active").Matches(values));
+        Assert.True(Filter.IsNull("tags").Matches(values));
+        Assert.False(Filter.IsNull("tenant").Matches(new Lookup { ["tenant"] = FieldValue.String(string.Empty) }));
+        Assert.False(Filter.IsNull("missing").Matches(values));
+    }
+
+    [Fact]
+    public void IsNull_RejectsInvalidArgumentsAndUnknownFields()
+    {
+        Assert.Throws<ArgumentException>(() => Filter.IsNull(" "));
+        Assert.Throws<ArgumentNullException>(() => Filter.IsNull(null!));
+        Assert.Throws<ArgumentException>(() => Filter.IsNull("unknown").Evaluate(View()));
+        Assert.Equal("tenant is null", Filter.IsNull("tenant").ToString());
+    }
+
     private sealed class Lookup : Dictionary<string, FieldValue>, IFieldValueLookup
     {
         public bool TryGet(string field, out FieldValue value) => TryGetValue(field, out value);

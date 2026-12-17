@@ -17,10 +17,11 @@ namespace Faro.VectorData;
 /// Supported: <c>&amp;&amp;</c>, <c>||</c>, <c>!</c>, equality/inequality on keyword (string, Guid),
 /// bool and numeric (numbers, dates and times) fields, ranges on numeric fields, a bare bool field,
 /// <c>Contains</c> for tags/keyword fields in either direction (also over an inline or captured
-/// array of numbers), and <c>tags.Any(t =&gt; values.Contains(t))</c>. Comparing a non-nullable
-/// value-type field with <see langword="null"/> is constant. Captured variables and constants are
-/// inlined by the abstractions' preprocessing visitor before translation. Everything else, including
-/// comparisons of nullable fields with <see langword="null"/>, throws
+/// array of numbers), and <c>tags.Any(t =&gt; values.Contains(t))</c>. Comparing a field with
+/// <see langword="null"/> translates to <c>Filter.IsNull</c> (constant for a non-nullable value-type
+/// field). As in LINQ to Objects, a null value fails every comparison except <c>== null</c>, so a
+/// negated comparison includes it. Captured variables and constants are inlined by the abstractions'
+/// preprocessing visitor before translation. Everything else throws
 /// <see cref="NotSupportedException"/> rather than being silently ignored.
 /// </remarks>
 internal sealed class FaroFilterTranslator<TRecord> : FilterTranslatorBase
@@ -131,14 +132,15 @@ internal sealed class FaroFilterTranslator<TRecord> : FilterTranslatorBase
     {
         if (value is null)
         {
-            // A non-nullable value-type field is never null; nullable fields are indexed without a
-            // null marker, so null comparisons on them cannot be evaluated.
+            // A non-nullable value-type field is never null; any other field is indexed with a null
+            // marker that Filter.IsNull reads.
             if (field.Property.Type.IsValueType && Nullable.GetUnderlyingType(field.Property.Type) is null)
             {
                 return negate ? FaroFilter.All : None;
             }
 
-            throw Unsupported($"comparing field '{field.Name}' with null");
+            FaroFilter isNull = FaroFilter.IsNull(field.Name);
+            return negate ? FaroFilter.Not(isNull) : isNull;
         }
 
         FaroFilter result = field.Kind switch
@@ -233,30 +235,48 @@ internal sealed class FaroFilterTranslator<TRecord> : FilterTranslatorBase
 
     private FaroFilter AnyOf(BoundField field, IEnumerable values)
     {
+        // A null in the list matches the records where the field is null, as in LINQ to Objects.
+        bool hasNull = false;
+        FaroFilter? result = null;
         if (field.Kind is FieldKind.Keyword or FieldKind.Tag)
         {
             var strings = new List<string>();
             foreach (object? value in values)
             {
-                if (value is not null)
+                if (value is null)
+                {
+                    hasNull = true;
+                }
+                else
                 {
                     strings.Add(RequireKeyword(field, value));
                 }
             }
 
-            return strings.Count == 0 ? None : FaroFilter.In(field.Name, strings.ToArray());
+            if (strings.Count != 0)
+            {
+                result = FaroFilter.In(field.Name, strings.ToArray());
+            }
+        }
+        else
+        {
+            foreach (object? value in values)
+            {
+                if (value is null)
+                {
+                    hasNull = true;
+                    continue;
+                }
+
+                FaroFilter equality = Equality(field, value, negate: false);
+                result = result is null ? equality : FaroFilter.Or(result, equality);
+            }
         }
 
-        FaroFilter? result = null;
-        foreach (object? value in values)
+        if (hasNull)
         {
-            if (value is null)
-            {
-                continue;
-            }
-
-            FaroFilter equality = Equality(field, value, negate: false);
-            result = result is null ? equality : FaroFilter.Or(result, equality);
+            FaroFilter isNull = Equality(field, null, negate: false);
+            result = result is null ? isNull : FaroFilter.Or(result, isNull);
         }
 
         return result ?? None;

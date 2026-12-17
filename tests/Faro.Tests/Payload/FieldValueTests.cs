@@ -50,4 +50,34 @@ public class FieldValueTests
         Assert.Equal(FieldKind.Tag, value.Kind);
         Assert.Empty(value.AsTags());
     }
+
+    [Fact]
+    public void Null_IsNullForEveryKindAndExposesNeutralValues()
+    {
+        foreach (FieldKind kind in Enum.GetValues<FieldKind>())
+        {
+            FieldValue value = FieldValue.Null(kind);
+
+            Assert.Equal(kind, value.Kind);
+            Assert.True(value.IsNull);
+            Assert.False(value.IsMissing);
+            Assert.Equal(string.Empty, value.AsString());
+            Assert.Equal(0, value.AsNumber());
+            Assert.False(value.AsBool());
+            Assert.Empty(value.AsTags());
+        }
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => FieldValue.Null((FieldKind)99));
+    }
+
+    [Fact]
+    public void IsNull_DistinguishesNullFromEmptyAndDefaultValues()
+    {
+        Assert.True(FieldValue.String(null).IsNull);
+        Assert.True(FieldValue.Tags(null).IsNull);
+        Assert.False(FieldValue.String(string.Empty).IsNull);
+        Assert.False(FieldValue.Tags([]).IsNull);
+        Assert.False(FieldValue.NumberValue(0).IsNull);
+        Assert.False(FieldValue.Boolean(false).IsNull);
+    }
 }

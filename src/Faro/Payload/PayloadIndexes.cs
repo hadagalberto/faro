@@ -1,39 +1,64 @@
 namespace Faro.Payload;
 
-/// <summary>Marker for an inverted index over one payload field.</summary>
+/// <summary>An inverted index over one payload field.</summary>
 internal interface IPayloadIndex
 {
+    /// <summary>Records that <paramref name="id"/> holds a null value for this field.</summary>
+    void AddNull(int id);
+
+    /// <summary>Forgets a null value recorded by <see cref="AddNull"/>.</summary>
+    void RemoveNull(int id);
+
+    /// <summary>The ids whose value for this field is null (a copy).</summary>
+    HashSet<int> GetNulls();
+}
+
+/// <summary>Null tracking shared by the payload indexes: a null value is in no posting list.</summary>
+internal abstract class PayloadIndexBase : IPayloadIndex
+{
+    private readonly HashSet<int> _nulls = [];
+
+    public void AddNull(int id) => _nulls.Add(id);
+
+    public void RemoveNull(int id) => _nulls.Remove(id);
+
+    public HashSet<int> GetNulls() => new(_nulls);
 }
 
 /// <summary>
 /// Inverted index for keyword and tag fields: value to the set of vector ids carrying it.
 /// </summary>
-internal sealed class TermIndex : IPayloadIndex
+internal sealed class TermIndex : PayloadIndexBase
 {
     private readonly Dictionary<string, HashSet<int>> _postings = new(StringComparer.Ordinal);
 
     internal void Add(int id, FieldValue value)
     {
-        if (value.Kind == FieldKind.Tag)
+        if (value.IsNull)
+        {
+            AddNull(id);
+        }
+        else if (value.Kind == FieldKind.Tag)
         {
             foreach (string tag in value.AsTags())
             {
                 AddValue(tag, id);
             }
         }
-        else
+        else if (value.Kind == FieldKind.Keyword)
         {
-            string text = value.AsString();
-            if (value.Kind == FieldKind.Keyword && text.Length != 0)
-            {
-                AddValue(text, id);
-            }
+            // The empty string is a value like any other; only null is left out of the postings.
+            AddValue(value.AsString(), id);
         }
     }
 
     internal void Remove(int id, FieldValue value)
     {
-        if (value.Kind == FieldKind.Tag)
+        if (value.IsNull)
+        {
+            RemoveNull(id);
+        }
+        else if (value.Kind == FieldKind.Tag)
         {
             foreach (string tag in value.AsTags())
             {
@@ -91,7 +116,7 @@ internal sealed class TermIndex : IPayloadIndex
 /// Ordered index for numeric fields. Keys are kept sorted so a range scan stops as soon as the
 /// upper bound is passed instead of visiting the whole vocabulary.
 /// </summary>
-internal sealed class NumericIndex : IPayloadIndex
+internal sealed class NumericIndex : PayloadIndexBase
 {
     private readonly SortedDictionary<double, HashSet<int>> _values = new();
 
@@ -156,7 +181,7 @@ internal sealed class NumericIndex : IPayloadIndex
 }
 
 /// <summary>Inverted index for boolean fields.</summary>
-internal sealed class BoolIndex : IPayloadIndex
+internal sealed class BoolIndex : PayloadIndexBase
 {
     private readonly HashSet<int> _true = [];
     private readonly HashSet<int> _false = [];
@@ -189,6 +214,17 @@ internal sealed class FilterIndexView
     internal NumericIndex Numeric(string field) => Get<NumericIndex>(field, FieldKind.Numeric);
 
     internal BoolIndex Bool(string field) => Get<BoolIndex>(field, FieldKind.Bool);
+
+    /// <summary>The ids whose value for <paramref name="field"/> is null, whatever its kind.</summary>
+    internal HashSet<int> Nulls(string field)
+    {
+        if (!_indexes.TryGetValue(field, out IPayloadIndex? index))
+        {
+            throw new ArgumentException($"payload field '{field}' is not declared in this schema", nameof(field));
+        }
+
+        return index.GetNulls();
+    }
 
     private TIndex Get<TIndex>(string field, FieldKind expected)
         where TIndex : IPayloadIndex

@@ -70,16 +70,31 @@ jobs:
             artifacts/*.nupkg
             artifacts/*.snupkg
 
-      - name: Log in to nuget.org (Trusted Publishing)
-        id: login
+      # Each package is pushed with its own short-lived key: with one key for both, nuget.org
+      # accepted the first package and answered 409 Conflict for the second (0.8.0 and 0.8.1).
+      # Pushing a .nupkg also pushes the matching .snupkg to the symbol server.
+      - name: Log in to nuget.org for Faro (Trusted Publishing)
+        id: login-core
         uses: NuGet/login@v1
         with:
           user: hadagalberto
 
-      # Pushing a .nupkg also pushes the matching .snupkg to the symbol server.
-      - name: Push to nuget.org
+      - name: Push Faro
         run: >-
-          dotnet nuget push "artifacts/*.nupkg"
-          --api-key "${{ steps.login.outputs.NUGET_API_KEY }}"
+          dotnet nuget push "artifacts/Faro.${GITHUB_REF_NAME#v}.nupkg"
+          --api-key "${{ steps.login-core.outputs.NUGET_API_KEY }}"
+          --source https://api.nuget.org/v3/index.json
+          --skip-duplicate
+
+      - name: Log in to nuget.org for Faro.Connectors.VectorData (Trusted Publishing)
+        id: login-connector
+        uses: NuGet/login@v1
+        with:
+          user: hadagalberto
+
+      - name: Push Faro.Connectors.VectorData
+        run: >-
+          dotnet nuget push "artifacts/Faro.Connectors.VectorData.${GITHUB_REF_NAME#v}.nupkg"
+          --api-key "${{ steps.login-connector.outputs.NUGET_API_KEY }}"
           --source https://api.nuget.org/v3/index.json
           --skip-duplicate

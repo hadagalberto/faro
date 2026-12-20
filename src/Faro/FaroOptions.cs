@@ -31,4 +31,18 @@ public sealed class FaroOptions
     /// See <c>docs/design/encryption-at-rest.md</c>.
     /// </summary>
     public FaroEncryption? Encryption { get; set; }
+
+    /// <summary>
+    /// When set to a positive byte count, <see cref="FaroDb"/> automatically runs a checkpoint
+    /// after a write once the write-ahead log reaches or exceeds this size. Defaults to
+    /// <see langword="null"/> (manual checkpointing only). Has no effect in in-memory mode.
+    /// </summary>
+    public long? AutoCheckpointWalBytes { get; set; }
+
+    /// <summary>
+    /// When set to a positive record count, <see cref="FaroDb"/> automatically runs a checkpoint
+    /// after a write once this many WAL records have accumulated since the last checkpoint.
+    /// Defaults to <see langword="null"/> (manual checkpointing only). Has no effect in in-memory mode.
+    /// </summary>
+    public int? AutoCheckpointRecords { get; set; }
 }

@@ -163,12 +163,17 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
 
     int IPersistedCollection.CollectionId => _collectionId;
 
+    int IPersistedCollection.VocabularyCount => _collection.TextIndex.VocabularyCount;
+
     /// <summary>Inserts or replaces one record.</summary>
     /// <param name="key">The caller's stable key.</param>
     /// <param name="vector">Vector with the collection's dimensionality.</param>
     /// <param name="payload">The typed payload to store.</param>
-    public void Upsert(TKey key, ReadOnlySpan<float> vector, TPayload payload) =>
+    public void Upsert(TKey key, ReadOnlySpan<float> vector, TPayload payload)
+    {
         UpsertCore(key, vector, payload);
+        _db.MaybeAutoCheckpoint();
+    }
 
     /// <summary>
     /// Upserts many records. Payload preparation and HNSW insertion run in parallel; WAL appends
@@ -201,6 +206,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         // A batch is one commit group in Batched mode: fsync the WAL here so a process crash after
         // the call cannot lose records that are still sitting in the FileStream buffer.
         _db.Flush();
+        _db.MaybeAutoCheckpoint();
     }
 
     /// <summary>
@@ -213,7 +219,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
     /// <param name="cancellationToken">Cancels the operation before it starts.</param>
     public Task UpsertAsync(
         TKey key, float[] vector, TPayload payload, CancellationToken cancellationToken = default) =>
-        Task.Run(() => UpsertCore(key, vector, payload), cancellationToken);
+        Task.Run(() => Upsert(key, vector, payload), cancellationToken);
 
     /// <summary>Runs <see cref="UpsertBatch"/> on the thread pool (no asynchronous I/O underneath).</summary>
     /// <param name="items">Keys, vectors and payloads to upsert.</param>
@@ -229,6 +235,7 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
     public bool Delete(TKey key)
     {
         ValidateKey(key);
+        bool removed;
         lock (KeyGate(key))
         {
             _db.Gate.EnterReadLock();
@@ -244,13 +251,20 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
                 _collection.Delete(id);
                 _state.ApplyDelete(id);
                 _db.AppendDelete(_collectionId, id);
-                return true;
+                removed = true;
             }
             finally
             {
                 _db.Gate.ExitReadLock();
             }
         }
+
+        if (removed)
+        {
+            _db.MaybeAutoCheckpoint();
+        }
+
+        return removed;
     }
 
     /// <summary>Runs <see cref="Delete"/> on the thread pool (no asynchronous I/O underneath).</summary>
@@ -389,6 +403,191 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         CancellationToken cancellationToken = default) =>
         Task.Run(() => Search(query, k, filter, efSearch), cancellationToken);
 
+    /// <summary>Searches by vector using <see cref="FaroSearchOptions"/>, including optional score thresholding.</summary>
+    /// <param name="query">The query vector.</param>
+    /// <param name="k">Maximum number of hits.</param>
+    /// <param name="options">Search options (filter, beam width and optional score threshold).</param>
+    /// <returns>Best-first hits with caller keys.</returns>
+    public SearchHit<TKey>[] Search(ReadOnlySpan<float> query, int k, FaroSearchOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        _db.Gate.EnterReadLock();
+        try
+        {
+            _db.ValidateCollection(_state);
+            return MapHits(_collection.Search(query, k, options));
+        }
+        finally
+        {
+            _db.Gate.ExitReadLock();
+        }
+    }
+
+    /// <summary>Runs <see cref="Search(ReadOnlySpan{float}, int, FaroSearchOptions)"/> on the thread pool.</summary>
+    /// <param name="query">The query vector.</param>
+    /// <param name="k">Maximum number of hits.</param>
+    /// <param name="options">Search options.</param>
+    /// <param name="cancellationToken">Cancels the operation before it starts.</param>
+    public Task<SearchHit<TKey>[]> SearchAsync(
+        float[] query,
+        int k,
+        FaroSearchOptions options,
+        CancellationToken cancellationToken = default) =>
+        Task.Run(() => Search(query, k, options), cancellationToken);
+
+    /// <summary>
+    /// Searches multiple queries in parallel, returning one best-first hit array per query in
+    /// input order.
+    /// </summary>
+    /// <param name="queries">The query vectors.</param>
+    /// <param name="k">Maximum number of hits per query; must be positive.</param>
+    /// <param name="options">Optional filter, beam width and score threshold applied to every query.</param>
+    /// <returns>An array of hit arrays, one per query.</returns>
+    public SearchHit<TKey>[][] SearchBatch(
+        IReadOnlyList<float[]> queries,
+        int k,
+        FaroSearchOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(queries);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(k);
+        if (options?.EfSearch is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "EfSearch must be positive.");
+        }
+
+        if (options?.ScoreThreshold is float threshold && !float.IsFinite(threshold))
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), threshold, "ScoreThreshold must be finite.");
+        }
+
+        // Validate collection state and queries upfront on the calling thread.
+        _db.Gate.EnterReadLock();
+        try
+        {
+            _db.ValidateCollection(_state);
+            if (options?.Filter is { IsAll: false } filter)
+            {
+                _collection.ValidateFilterFields(filter);
+            }
+
+            for (int i = 0; i < queries.Count; i++)
+            {
+                if (queries[i] is null)
+                {
+                    throw new ArgumentException($"query at index {i} is null.", nameof(queries));
+                }
+
+                _collection.Index.ValidateQuery(queries[i]);
+            }
+        }
+        finally
+        {
+            _db.Gate.ExitReadLock();
+        }
+
+        if (queries.Count == 0)
+        {
+            return [];
+        }
+
+        FaroSearchOptions effective = options ?? new FaroSearchOptions();
+        if (queries.Count == 1)
+        {
+            return [Search(queries[0], k, effective)];
+        }
+
+        // Each worker acquires the DB read gate on its own thread (ReaderWriterLockSlim is
+        // thread-affine), so a concurrent Checkpoint or Vacuum remains safe.
+        var output = new SearchHit<TKey>[queries.Count][];
+        Parallel.For(0, queries.Count, i => output[i] = Search(queries[i], k, effective));
+        return output;
+    }
+
+    /// <summary>Runs <see cref="SearchBatch"/> on the thread pool (no asynchronous I/O underneath).</summary>
+    /// <param name="queries">The query vectors.</param>
+    /// <param name="k">Maximum number of hits per query.</param>
+    /// <param name="options">Optional filter, beam width and score threshold.</param>
+    /// <param name="cancellationToken">Cancels the operation before it starts.</param>
+    public Task<SearchHit<TKey>[][]> SearchBatchAsync(
+        IReadOnlyList<float[]> queries,
+        int k,
+        FaroSearchOptions? options = null,
+        CancellationToken cancellationToken = default) =>
+        Task.Run(() => SearchBatch(queries, k, options), cancellationToken);
+
+    private SearchHit<TKey>[] MapHits(SearchResult[] hits)
+    {
+        var result = new List<SearchHit<TKey>>(hits.Length);
+        foreach (SearchResult hit in hits)
+        {
+            if (_idToKey.TryGetValue(hit.Id, out TKey? key))
+            {
+                result.Add(new SearchHit<TKey> { Key = key, Score = hit.Score });
+            }
+        }
+
+        return result.ToArray();
+    }
+
+    /// <summary>
+    /// Searches by vector and reranks candidates with Maximal Marginal Relevance (MMR) to balance
+    /// query relevance against diversity among selected hits.
+    /// </summary>
+    /// <param name="query">The query vector.</param>
+    /// <param name="k">Maximum number of diversified hits.</param>
+    /// <param name="lambda">Relevance-vs-diversity weight in <c>[0, 1]</c>; defaults to <c>0.5</c>.</param>
+    /// <param name="fetchK">Candidate pool size retrieved before MMR selection (at least <paramref name="k"/>).</param>
+    /// <param name="filter">Optional payload filter.</param>
+    /// <param name="efSearch">Optional beam width override.</param>
+    /// <returns>MMR-ordered hits with caller keys and original query scores.</returns>
+    public SearchHit<TKey>[] SearchMmr(
+        ReadOnlySpan<float> query,
+        int k,
+        double lambda = 0.5,
+        int? fetchK = null,
+        Filter? filter = null,
+        int? efSearch = null)
+    {
+        _db.Gate.EnterReadLock();
+        try
+        {
+            _db.ValidateCollection(_state);
+            SearchResult[] hits = _collection.SearchMmr(query, k, lambda, fetchK, filter, efSearch);
+            var result = new List<SearchHit<TKey>>(hits.Length);
+            foreach (SearchResult hit in hits)
+            {
+                if (_idToKey.TryGetValue(hit.Id, out TKey? key))
+                {
+                    result.Add(new SearchHit<TKey> { Key = key, Score = hit.Score });
+                }
+            }
+
+            return result.ToArray();
+        }
+        finally
+        {
+            _db.Gate.ExitReadLock();
+        }
+    }
+
+    /// <summary>Runs <see cref="SearchMmr"/> on the thread pool (no asynchronous I/O underneath).</summary>
+    /// <param name="query">The query vector.</param>
+    /// <param name="k">Maximum number of diversified hits.</param>
+    /// <param name="lambda">Relevance-vs-diversity weight in <c>[0, 1]</c>; defaults to <c>0.5</c>.</param>
+    /// <param name="fetchK">Candidate pool size retrieved before MMR selection.</param>
+    /// <param name="filter">Optional payload filter.</param>
+    /// <param name="efSearch">Optional beam width override.</param>
+    /// <param name="cancellationToken">Cancels the operation before it starts.</param>
+    public Task<SearchHit<TKey>[]> SearchMmrAsync(
+        float[] query,
+        int k,
+        double lambda = 0.5,
+        int? fetchK = null,
+        Filter? filter = null,
+        int? efSearch = null,
+        CancellationToken cancellationToken = default) =>
+        Task.Run(() => SearchMmr(query, k, lambda, fetchK, filter, efSearch), cancellationToken);
+
     /// <summary>Runs a vector and BM25 search and fuses the two rankings.</summary>
     /// <param name="query">The query vector.</param>
     /// <param name="text">The full-text query.</param>
@@ -474,6 +673,31 @@ public class FaroDbCollection<TKey, TPayload> : IPersistedCollection
         _collection.Index.RebindMappedVectors(region, offsets);
 
     void IPersistedCollection.DetachMappedVectors() => _collection.Index.DetachMappedVectors();
+
+    void IPersistedCollection.Vacuum()
+    {
+        Dictionary<int, int> idMap = _collection.CompactDense();
+        var oldIdToKey = new Dictionary<int, TKey>(_idToKey);
+        _keyToId.Clear();
+        _idToKey.Clear();
+
+        var denseNodes = new PersistedNode[idMap.Count];
+        var denseRecords = new PersistedRecord[idMap.Count];
+
+        foreach ((int oldId, int newId) in idMap)
+        {
+            TKey key = oldIdToKey[oldId];
+            _keyToId[key] = newId;
+            _idToKey[newId] = key;
+
+            denseNodes[newId] = _collection.Index.ExportNode(newId);
+            byte[] serialized = _collection.GetSerializedPayload(newId)
+                ?? throw new InvalidOperationException($"missing payload for dense id {newId} during vacuum");
+            denseRecords[newId] = new PersistedRecord(newId, EncodeKey(key), serialized);
+        }
+
+        _state.ReplaceAll(denseNodes, denseRecords);
+    }
 
     private void UpsertCore(TKey key, ReadOnlySpan<float> vector, TPayload payload)
     {

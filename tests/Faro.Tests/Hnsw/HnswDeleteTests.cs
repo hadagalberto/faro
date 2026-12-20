@@ -170,7 +170,7 @@ public class HnswDeleteTests : PersistenceTestBase
 
         // A tombstoned node at the highest level must not become the restored entry point.
         var forged = exported.Select(n => n.Id == 0
-            ? new Faro.Persistence.PersistedNode(n.Id, 20, true, n.Vector, NewLayers(21), NewLayers(21))
+            ? new Faro.Persistence.PersistedNode(n.Id, 20, true, n.VectorSpan.ToArray(), NewLayers(21), NewLayers(21))
             : n).ToArray();
         var restoredForged = NewIndex(Dim);
         restoredForged.Restore(forged, null, null);

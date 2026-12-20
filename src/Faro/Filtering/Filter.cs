@@ -113,6 +113,57 @@ public abstract class Filter
         return new InFilter(field, copy);
     }
 
+    /// <summary>Creates a filter matching keyword or tag values that start with <paramref name="prefix"/> (ordinal comparison).</summary>
+    /// <param name="field">The declared keyword or tag field name.</param>
+    /// <param name="prefix">The required prefix. An empty prefix matches any record with an indexed value in the field.</param>
+    /// <returns>The filter.</returns>
+    public static Filter Prefix(string field, string prefix)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(field);
+        ArgumentNullException.ThrowIfNull(prefix);
+        return new PrefixFilter(field, prefix);
+    }
+
+    /// <summary>Creates a filter matching tag fields that contain every supplied tag value.</summary>
+    /// <param name="field">The declared tag field name.</param>
+    /// <param name="values">The required tags. The array is copied and deduplicated.</param>
+    /// <returns>The filter.</returns>
+    /// <exception cref="ArgumentException"><paramref name="values"/> is empty or contains <see langword="null"/>.</exception>
+    public static Filter AllTags(string field, params string[] values)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(field);
+        ArgumentNullException.ThrowIfNull(values);
+        if (values.Length == 0)
+        {
+            throw new ArgumentException("AllTags requires at least one value", nameof(values));
+        }
+
+        var distinct = new List<string>(values.Length);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < values.Length; i++)
+        {
+            string value = values[i] ?? throw new ArgumentException("AllTags values must not be null", nameof(values));
+            if (seen.Add(value))
+            {
+                distinct.Add(value);
+            }
+        }
+
+        return new AllTagsFilter(field, distinct.ToArray());
+    }
+
+    /// <summary>
+    /// Creates a filter matching records that carry an indexed value for <paramref name="field"/>
+    /// (non-empty keyword, non-empty tag list, non-NaN number, or boolean).
+    /// </summary>
+    /// <param name="field">The declared field name.</param>
+    /// <returns>The filter.</returns>
+    public static Filter Exists(string field)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(field);
+        return new ExistsFilter(field);
+    }
+
     /// <summary>Creates a strict greater-than filter on a numeric field.</summary>
     /// <param name="field">The declared numeric field name.</param>
     /// <param name="value">Exclusive lower bound.</param>
@@ -397,6 +448,121 @@ public abstract class Filter
 
             return false;
         }
+    }
+
+    private sealed class PrefixFilter(string field, string prefix) : Filter
+    {
+        internal override HashSet<int> Evaluate(FilterIndexView view) => view.Term(field).GetPrefix(prefix);
+
+        internal override bool Matches(IFieldValueLookup values)
+        {
+            if (!values.TryGet(field, out FieldValue stored))
+            {
+                return false;
+            }
+
+            if (stored.Kind is FieldKind.Keyword or FieldKind.Text)
+            {
+                string text = stored.AsString();
+                return text.Length != 0 && text.StartsWith(prefix, StringComparison.Ordinal);
+            }
+
+            if (stored.Kind == FieldKind.Tag)
+            {
+                IReadOnlyList<string> tags = stored.AsTags();
+                for (int i = 0; i < tags.Count; i++)
+                {
+                    if (tags[i].StartsWith(prefix, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        internal override void CollectFields(HashSet<string> fields) => fields.Add(field);
+
+        internal override void CollectUses(List<FieldUse> uses) =>
+            uses.Add(new FieldUse(field, "Prefix", [FieldKind.Keyword, FieldKind.Tag]));
+
+        internal override string Describe() => $"{field} startsWith \"{prefix}\"";
+    }
+
+    private sealed class AllTagsFilter(string field, string[] required) : Filter
+    {
+        internal override HashSet<int> Evaluate(FilterIndexView view) => view.Term(field).GetAll(required);
+
+        internal override bool Matches(IFieldValueLookup values)
+        {
+            if (!values.TryGet(field, out FieldValue stored) || stored.Kind != FieldKind.Tag)
+            {
+                return false;
+            }
+
+            IReadOnlyList<string> tags = stored.AsTags();
+            if (tags.Count < required.Length)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < required.Length; i++)
+            {
+                bool found = false;
+                for (int j = 0; j < tags.Count; j++)
+                {
+                    if (string.Equals(tags[j], required[i], StringComparison.Ordinal))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        internal override void CollectFields(HashSet<string> fields) => fields.Add(field);
+
+        internal override void CollectUses(List<FieldUse> uses) =>
+            uses.Add(new FieldUse(field, "AllTags", [FieldKind.Tag]));
+
+        internal override string Describe() => $"{field} all [{string.Join(", ", required)}]";
+    }
+
+    private sealed class ExistsFilter(string field) : Filter
+    {
+        internal override HashSet<int> Evaluate(FilterIndexView view) => view.Any(field).AllIds();
+
+        internal override bool Matches(IFieldValueLookup values)
+        {
+            if (!values.TryGet(field, out FieldValue stored))
+            {
+                return false;
+            }
+
+            return stored.Kind switch
+            {
+                FieldKind.Keyword or FieldKind.Text => stored.AsString().Length != 0,
+                FieldKind.Tag => stored.AsTags().Count > 0,
+                FieldKind.Numeric => !double.IsNaN(stored.Number),
+                FieldKind.Bool => true,
+                _ => false,
+            };
+        }
+
+        internal override void CollectFields(HashSet<string> fields) => fields.Add(field);
+
+        internal override void CollectUses(List<FieldUse> uses) =>
+            uses.Add(new FieldUse(field, "Exists", [FieldKind.Keyword, FieldKind.Tag, FieldKind.Numeric, FieldKind.Bool]));
+
+        internal override string Describe() => $"exists({field})";
     }
 
     private sealed class AndFilter(Filter left, Filter right) : Filter

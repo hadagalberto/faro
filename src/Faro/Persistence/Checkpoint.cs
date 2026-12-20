@@ -106,7 +106,7 @@ internal static class Checkpoint
             int slots = nodes.Length == 0 ? 0 : checked(nodes[^1].Id + 1);
             vectors.WriteInt32(slots);
             graph.WriteInt32(slots);
-            byte[]? emptyVector = null;
+            int vectorBytes = checked((int)collection.Definition.VectorByteLength);
             int next = 0;
             for (int slot = 0; slot < slots; slot++)
             {
@@ -115,13 +115,13 @@ internal static class Checkpoint
                 // and keep the existing dense checkpoint layout readable by older releases.
                 PersistedNode node = next < nodes.Length && nodes[next].Id == slot
                     ? nodes[next++]
-                    : new PersistedNode(slot, 0, true, emptyVector ??= new byte[checked((int)collection.Definition.VectorByteLength)], [], []);
+                    : PersistedNode.CreateTombstone(slot, vectorBytes);
                 // Keep vector bytes and topology in separate pages so mmap reads never pull in
                 // adjacency data, and page sizes stay deterministic for identical operation logs.
                 vectors.WriteInt32(node.Id);
                 vectors.WriteInt32(node.Level);
                 vectors.WriteBool(node.Deleted);
-                vectors.WriteBlob(node.Vector);
+                node.WriteVectorBlob(vectors);
 
                 graph.WriteInt32(node.Id);
                 node.WriteLayersOnly(graph);
@@ -766,12 +766,12 @@ internal static class Checkpoint
                 return (null, $"node {node.Id} has a vector but no graph entry");
             }
 
-            if (node.Vector.Length != expectedBytes)
+            if (node.VectorLength != expectedBytes)
             {
-                return (null, $"node {node.Id} vector is {node.Vector.Length} bytes, expected {expectedBytes}");
+                return (null, $"node {node.Id} vector is {node.VectorLength} bytes, expected {expectedBytes}");
             }
 
-            joined[i] = new PersistedNode(node.Id, node.Level, node.Deleted, node.Vector, links.Neighbors, links.Backbone);
+            joined[i] = new PersistedNode(node.Id, node.Level, node.Deleted, node.VectorSpan.ToArray(), links.Neighbors, links.Backbone);
         }
 
         return (joined, null);

@@ -8,9 +8,11 @@ namespace Faro;
 internal interface IPersistedCollection
 {
     int CollectionId { get; }
+    int VocabularyCount { get; }
     Bm25Snapshot GetTextSnapshot();
     void Rebind(MappedVectorRegion region, IReadOnlyDictionary<int, long> offsets);
     void DetachMappedVectors();
+    void Vacuum();
 }
 
 /// <summary>
@@ -40,6 +42,18 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
 
     private FaroDb(string? path, FaroOptions options, bool inMemory)
     {
+        if (options.AutoCheckpointWalBytes is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options), options.AutoCheckpointWalBytes, "AutoCheckpointWalBytes must be positive when specified.");
+        }
+
+        if (options.AutoCheckpointRecords is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options), options.AutoCheckpointRecords, "AutoCheckpointRecords must be positive when specified.");
+        }
+
         Path = path;
         IsInMemory = inMemory;
         Options = options;
@@ -92,8 +106,13 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         }
 
         string walPath = path! + WalFile.Suffix;
-        WalReplay replay = WalFile.Scan(walPath, options.Recovery, _recoveryReport, _generation, Replay, _encryption);
-        _wal = new WalFile(walPath, options.Durability, replay, _generation, options.TruncateTornTail, _encryption);
+        long replayedRecords = 0;
+        WalReplay replay = WalFile.Scan(walPath, options.Recovery, _recoveryReport, _generation, record =>
+        {
+            Replay(record);
+            replayedRecords++;
+        }, _encryption);
+        _wal = new WalFile(walPath, options.Durability, replay, _generation, options.TruncateTornTail, _encryption, replayedRecords);
 
         // An encrypted checkpoint holds ciphertext, so its vectors were decrypted into arrays by
         // Checkpoint.Read and are never mapped (docs/design/encryption-at-rest.md).
@@ -109,6 +128,9 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                     offsets.Remove(nodeId);
                 }
             }
+
+            // Drop duplicate heap vector arrays in DatabaseState for all nodes now backed by mmap.
+            BindStateToMapping();
         }
     }
 
@@ -179,6 +201,8 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
             TruncateTornTail = options?.TruncateTornTail ?? true,
             Recovery = CheckpointRecovery.Salvage,
             Encryption = options?.Encryption,
+            AutoCheckpointWalBytes = options?.AutoCheckpointWalBytes,
+            AutoCheckpointRecords = options?.AutoCheckpointRecords,
         };
         FaroDb db = Open(path, recoveryOptions);
         report = db.RecoveryReport;
@@ -230,6 +254,8 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         ThrowIfDisposed();
         KeyCodec<TKey>.Validate();
 
+        bool createdNew = false;
+        FaroDbCollection<TKey, TPayload> result;
         lock (_collectionGate)
         {
             if (_collections.TryGetValue(name, out object? existing))
@@ -293,16 +319,24 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                 {
                     AppendCreate(definition);
                     _state.Add(collectionState);
+                    createdNew = true;
                 }
 
                 _collections.Add(name, collection);
-                return collection;
+                result = collection;
             }
             finally
             {
                 _gate.ExitWriteLock();
             }
         }
+
+        if (createdNew)
+        {
+            MaybeAutoCheckpoint();
+        }
+
+        return result;
     }
 
     /// <summary>Gets a collection with a caller-chosen key type that was opened in this session.</summary>
@@ -355,6 +389,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ThrowIfDisposed();
 
+        bool deleted;
         lock (_collectionGate)
         {
             _gate.EnterWriteLock();
@@ -370,13 +405,20 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
                 _collections.Remove(name);
                 _state.Remove(id);
                 AppendDeleteCollection(id);
-                return true;
+                deleted = true;
             }
             finally
             {
                 _gate.ExitWriteLock();
             }
         }
+
+        if (deleted)
+        {
+            MaybeAutoCheckpoint();
+        }
+
+        return deleted;
     }
 
     /// <summary>Flushes pending WAL records according to the configured durability mode.</summary>
@@ -458,6 +500,65 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         Task.Run(Purge, cancellationToken);
 
     /// <summary>
+    /// Compacts every collection by renumbering live internal ids densely from 0, dropping all
+    /// tombstone slots, rebuilding HNSW/payload/BM25 indexes and shrinking both memory usage and
+    /// the checkpoint file on disk. Caller keys (<c>TKey</c>), payloads and search semantics are
+    /// preserved.
+    /// </summary>
+    /// <param name="erase">
+    /// When <see langword="true"/>, overwrites the replaced checkpoint and write-ahead log with
+    /// zeros before releasing them (combining <see cref="Vacuum"/> with <see cref="Purge"/>).
+    /// </param>
+    /// <remarks>
+    /// Works in both file-backed and in-memory mode. Takes the database write lock so concurrent
+    /// searches and writes wait until compaction finishes.
+    /// </remarks>
+    public void Vacuum(bool erase = false)
+    {
+        ThrowIfDisposed();
+        lock (_collectionGate)
+        {
+            _gate.EnterWriteLock();
+            try
+            {
+                ThrowIfDisposed();
+                var openIds = new HashSet<int>();
+                foreach (object value in _collections.Values)
+                {
+                    if (value is IPersistedCollection persisted)
+                    {
+                        persisted.Vacuum();
+                        openIds.Add(persisted.CollectionId);
+                    }
+                }
+
+                foreach (CollectionState state in _state.Snapshot())
+                {
+                    if (!openIds.Contains(state.Definition.Id))
+                    {
+                        state.VacuumUnopened();
+                    }
+                }
+
+                if (!IsInMemory)
+                {
+                    WriteCheckpointLocked(erase, changeKey: false, newKey: null);
+                }
+            }
+            finally
+            {
+                _gate.ExitWriteLock();
+            }
+        }
+    }
+
+    /// <summary>Runs <see cref="Vacuum"/> on the thread pool (no asynchronous I/O underneath).</summary>
+    /// <param name="erase">When <see langword="true"/>, securely overwrites the old checkpoint and WAL.</param>
+    /// <param name="cancellationToken">Cancels the wait before vacuuming starts.</param>
+    public Task VacuumAsync(bool erase = false, CancellationToken cancellationToken = default) =>
+        Task.Run(() => Vacuum(erase), cancellationToken);
+
+    /// <summary>
     /// Changes the encryption key of the database files: writes a checkpoint under
     /// <paramref name="newKey"/>, then erases everything the previous key protected exactly as
     /// <see cref="Purge"/> does, and restarts the write-ahead log under the new key. Rotates a key,
@@ -512,6 +613,221 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         Task.Run(() => Rekey(newKey), cancellationToken);
 
     /// <summary>
+    /// Returns a point-in-time snapshot of database and per-collection statistics, including
+    /// checkpoint and WAL sizes, WAL record count since the last checkpoint, and live/tombstone
+    /// counts for every collection (including collections not yet opened in this session).
+    /// </summary>
+    public FaroDbStats GetStats()
+    {
+        ThrowIfDisposed();
+        lock (_collectionGate)
+        {
+            _gate.EnterReadLock();
+            try
+            {
+                ThrowIfDisposed();
+                long checkpointBytes = !IsInMemory && Path is not null && File.Exists(Path)
+                    ? new FileInfo(Path).Length
+                    : 0;
+                long walBytes = _wal?.LengthBytes ?? 0;
+                long walRecords = _wal?.RecordCount ?? 0;
+
+                CollectionState[] states = _state.Snapshot();
+                var collections = new List<CollectionStats>(states.Length);
+                foreach (CollectionState state in states)
+                {
+                    (int live, int totalSlots, int tombstones) = state.GetCounts();
+                    bool isOpen = _collections.TryGetValue(state.Definition.Name, out object? opened) &&
+                                  opened is IPersistedCollection;
+                    int? vocabularyCount = isOpen && opened is IPersistedCollection persisted
+                        ? persisted.VocabularyCount
+                        : null;
+                    collections.Add(new CollectionStats(
+                        state.Definition.Name,
+                        state.Definition.Dimensions,
+                        state.Definition.Distance,
+                        live,
+                        totalSlots,
+                        tombstones,
+                        isOpen,
+                        vocabularyCount));
+                }
+
+                collections.Sort(static (a, b) => string.CompareOrdinal(a.Name, b.Name));
+                return new FaroDbStats(
+                    Path,
+                    IsInMemory,
+                    IsEncrypted,
+                    _generation,
+                    checkpointBytes,
+                    walBytes,
+                    walRecords,
+                    collections);
+            }
+            finally
+            {
+                _gate.ExitReadLock();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Writes an online, crash-consistent standalone checkpoint copy of this database to
+    /// <paramref name="destinationPath"/> without closing or disrupting the live database.
+    /// Preserves the database's current encryption key (if encrypted). Works in both file-backed
+    /// and in-memory mode.
+    /// </summary>
+    /// <param name="destinationPath">Path of the destination <c>.faro</c> file.</param>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="destinationPath"/> is empty or refers to this database's own open file.
+    /// </exception>
+    public void BackupTo(string destinationPath)
+    {
+        ThrowIfDisposed();
+        BackupToCore(destinationPath, overrideEncryption: false, encryption: null);
+    }
+
+    /// <summary>
+    /// Writes an online, crash-consistent standalone checkpoint copy of this database to
+    /// <paramref name="destinationPath"/> using an explicit encryption setting: pass a
+    /// <see cref="FaroEncryption"/> key to encrypt the backup, or <see langword="null"/> for an
+    /// unencrypted backup. Works in both file-backed and in-memory mode.
+    /// </summary>
+    /// <param name="destinationPath">Path of the destination <c>.faro</c> file.</param>
+    /// <param name="encryption">Encryption key for the backup file, or <see langword="null"/> for plaintext.</param>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="destinationPath"/> is empty or refers to this database's own open file.
+    /// </exception>
+    /// <exception cref="ObjectDisposedException">The database or <paramref name="encryption"/> is disposed.</exception>
+    public void BackupTo(string destinationPath, FaroEncryption? encryption)
+    {
+        ThrowIfDisposed();
+        if (encryption is not null)
+        {
+            _ = encryption.Key.Length;
+        }
+
+        BackupToCore(destinationPath, overrideEncryption: true, encryption);
+    }
+
+    /// <summary>Runs <see cref="BackupTo(string)"/> on the thread pool (no asynchronous I/O underneath).</summary>
+    /// <param name="destinationPath">Path of the destination <c>.faro</c> file.</param>
+    /// <param name="cancellationToken">Cancels the wait before the backup starts.</param>
+    public Task BackupToAsync(string destinationPath, CancellationToken cancellationToken = default) =>
+        Task.Run(() => BackupTo(destinationPath), cancellationToken);
+
+    /// <summary>Runs <see cref="BackupTo(string, FaroEncryption?)"/> on the thread pool (no asynchronous I/O underneath).</summary>
+    /// <param name="destinationPath">Path of the destination <c>.faro</c> file.</param>
+    /// <param name="encryption">Encryption key for the backup file, or <see langword="null"/> for plaintext.</param>
+    /// <param name="cancellationToken">Cancels the wait before the backup starts.</param>
+    public Task BackupToAsync(
+        string destinationPath, FaroEncryption? encryption, CancellationToken cancellationToken = default) =>
+        Task.Run(() => BackupTo(destinationPath, encryption), cancellationToken);
+
+    private void BackupToCore(string destinationPath, bool overrideEncryption, FaroEncryption? encryption)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(destinationPath);
+        string fullDestination = System.IO.Path.GetFullPath(destinationPath);
+        if (Path is not null)
+        {
+            StringComparison pathComparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            if (string.Equals(fullDestination, Path, pathComparison))
+            {
+                throw new ArgumentException(
+                    "destinationPath must not refer to the currently open database file", nameof(destinationPath));
+            }
+        }
+
+        string? directory = System.IO.Path.GetDirectoryName(fullDestination);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        lock (_collectionGate)
+        {
+            _gate.EnterWriteLock();
+            try
+            {
+                ThrowIfDisposed();
+                var text = new Dictionary<int, Bm25Snapshot>();
+                foreach (object value in _collections.Values)
+                {
+                    if (value is IPersistedCollection persisted)
+                    {
+                        text[persisted.CollectionId] = persisted.GetTextSnapshot();
+                    }
+                }
+
+                ulong databaseId = _state.ComputeDatabaseId();
+                FaroEncryption? targetKey = overrideEncryption ? encryption : _encryption;
+                Faro.Persistence.Checkpoint.Write(
+                    fullDestination,
+                    databaseId,
+                    generation: 1,
+                    _state.Snapshot(),
+                    text,
+                    beforeRename: static () => { },
+                    keepReplaced: false,
+                    encryption: targetKey);
+            }
+            finally
+            {
+                _gate.ExitWriteLock();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Triggers a checkpoint when <see cref="FaroOptions.AutoCheckpointWalBytes"/> or
+    /// <see cref="FaroOptions.AutoCheckpointRecords"/> has been reached. Must be called only when
+    /// the caller holds neither <see cref="_gate"/> nor <see cref="_collectionGate"/>.
+    /// </summary>
+    internal void MaybeAutoCheckpoint()
+    {
+        if (IsInMemory || _disposed || !ShouldAutoCheckpoint())
+        {
+            return;
+        }
+
+        lock (_collectionGate)
+        {
+            _gate.EnterWriteLock();
+            try
+            {
+                if (_disposed || !ShouldAutoCheckpoint())
+                {
+                    return;
+                }
+
+                WriteCheckpointLocked(erase: false, changeKey: false, newKey: null);
+            }
+            finally
+            {
+                _gate.ExitWriteLock();
+            }
+        }
+    }
+
+    private bool ShouldAutoCheckpoint()
+    {
+        WalFile? wal = _wal;
+        if (wal is null)
+        {
+            return false;
+        }
+
+        if (Options.AutoCheckpointWalBytes is long maxBytes && wal.LengthBytes >= maxBytes)
+        {
+            return true;
+        }
+
+        return Options.AutoCheckpointRecords is int maxRecords && wal.RecordCount >= maxRecords;
+    }
+
+    /// <summary>
     /// Writes and installs a checkpoint, then resets the WAL. With <paramref name="erase"/>, the
     /// WAL records are overwritten with zeros before the reset (see <see cref="Purge"/>). With
     /// <paramref name="changeKey"/>, the checkpoint and the fresh log use <paramref name="newKey"/>.
@@ -525,75 +841,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
             _gate.EnterWriteLock();
             try
             {
-                _wal!.Flush();
-                var text = new Dictionary<int, Bm25Snapshot>();
-                var collections = new List<IPersistedCollection>();
-                foreach (object value in _collections.Values)
-                {
-                    if (value is IPersistedCollection persisted)
-                    {
-                        collections.Add(persisted);
-                        text[persisted.CollectionId] = persisted.GetTextSnapshot();
-                    }
-                }
-
-                ulong databaseId = _state.ComputeDatabaseId();
-                // Improvement item 4: the new checkpoint and the reset log carry the same, newer
-                // generation. A crash between the rename and the reset leaves a log with the old
-                // generation, which the next open recognises as already checkpointed.
-                ulong generation = _generation + 1;
-                FaroEncryption? encryption = changeKey ? newKey : _encryption;
-                bool hadMapping = _mapped is not null;
-                if (encryption is not null && hadMapping)
-                {
-                    // The database becomes encrypted and will not be mapped again: copy the mapped
-                    // vectors into arrays while the old mapping is still open.
-                    foreach (IPersistedCollection collection in collections)
-                    {
-                        collection.DetachMappedVectors();
-                    }
-                }
-
-                try
-                {
-                    Faro.Persistence.Checkpoint.Write(Path!, databaseId, generation, _state.Snapshot(), text, () =>
-                    {
-                        // Windows requires the previous mapping to be closed before replacement.
-                        _mapped?.Dispose();
-                        _mapped = null;
-                    }, keepReplaced: erase, encryption: encryption);
-                }
-                catch when (hadMapping && _mapped is null)
-                {
-                    // The rename failed. The old file and its offsets still describe the vectors.
-                    RebindCheckpoint(collections);
-                    throw;
-                }
-
-                _generation = generation;
-                _encryption = encryption;
-                if (encryption is null)
-                {
-                    _vectorOffsets = Faro.Persistence.Checkpoint.ReadVectorOffsets(
-                        Path!, Options.Recovery, _recoveryReport);
-                    RebindCheckpoint(collections);
-                }
-                else
-                {
-                    _vectorOffsets = [];
-                }
-
-                TestHooks.AfterCheckpointRename?.Invoke();
-                if (erase)
-                {
-                    // Every record is now in the installed checkpoint, so the replaced checkpoint
-                    // and the log's bytes can go.
-                    Faro.Persistence.Checkpoint.EraseReplaced(Path!);
-                    _wal.OverwriteRecords();
-                    TestHooks.AfterWalOverwrite?.Invoke(Path!);
-                }
-
-                _wal.ResetAfterCheckpoint(generation, encryption);
+                WriteCheckpointLocked(erase, changeKey, newKey);
             }
             finally
             {
@@ -602,12 +850,105 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
         }
     }
 
+    private void WriteCheckpointLocked(bool erase, bool changeKey, FaroEncryption? newKey)
+    {
+        _wal!.Flush();
+        var text = new Dictionary<int, Bm25Snapshot>();
+        var collections = new List<IPersistedCollection>();
+        foreach (object value in _collections.Values)
+        {
+            if (value is IPersistedCollection persisted)
+            {
+                collections.Add(persisted);
+                text[persisted.CollectionId] = persisted.GetTextSnapshot();
+            }
+        }
+
+        ulong databaseId = _state.ComputeDatabaseId();
+        // Improvement item 4: the new checkpoint and the reset log carry the same, newer
+        // generation. A crash between the rename and the reset leaves a log with the old
+        // generation, which the next open recognises as already checkpointed.
+        ulong generation = _generation + 1;
+        FaroEncryption? encryption = changeKey ? newKey : _encryption;
+        bool hadMapping = _mapped is not null;
+        if (encryption is not null && hadMapping)
+        {
+            // The database becomes encrypted and will not be mapped again: copy the mapped
+            // vectors into arrays while the old mapping is still open.
+            foreach (IPersistedCollection collection in collections)
+            {
+                collection.DetachMappedVectors();
+            }
+
+            foreach (CollectionState state in _state.Snapshot())
+            {
+                state.DetachMappedVectors();
+            }
+        }
+
+        try
+        {
+            Faro.Persistence.Checkpoint.Write(Path!, databaseId, generation, _state.Snapshot(), text, () =>
+            {
+                // Windows requires the previous mapping to be closed before replacement.
+                _mapped?.Dispose();
+                _mapped = null;
+            }, keepReplaced: erase, encryption: encryption);
+        }
+        catch when (hadMapping && _mapped is null)
+        {
+            // The rename failed. The old file and its offsets still describe the vectors.
+            RebindCheckpoint(collections);
+            throw;
+        }
+
+        _generation = generation;
+        _encryption = encryption;
+        if (encryption is null)
+        {
+            _vectorOffsets = Faro.Persistence.Checkpoint.ReadVectorOffsets(
+                Path!, Options.Recovery, _recoveryReport);
+            RebindCheckpoint(collections);
+        }
+        else
+        {
+            _vectorOffsets = [];
+        }
+
+        TestHooks.AfterCheckpointRename?.Invoke();
+        if (erase)
+        {
+            // Every record is now in the installed checkpoint, so the replaced checkpoint
+            // and the log's bytes can go.
+            Faro.Persistence.Checkpoint.EraseReplaced(Path!);
+            _wal.OverwriteRecords();
+            TestHooks.AfterWalOverwrite?.Invoke(Path!);
+        }
+
+        _wal.ResetAfterCheckpoint(generation, encryption);
+    }
+
     private void RebindCheckpoint(List<IPersistedCollection> collections)
     {
         _mapped = new MappedVectorRegion(Path!);
         foreach (IPersistedCollection collection in collections)
         {
             collection.Rebind(_mapped, VectorOffsets(collection.CollectionId));
+        }
+
+        BindStateToMapping();
+    }
+
+    private void BindStateToMapping()
+    {
+        if (_mapped is null)
+        {
+            return;
+        }
+
+        foreach (CollectionState state in _state.Snapshot())
+        {
+            state.BindMappedVectors(_mapped, VectorOffsets(state.Definition.Id));
         }
     }
 
@@ -731,7 +1072,7 @@ public sealed class FaroDb : IDisposable, IAsyncDisposable
 
                 if (_state.TryGet(collectionId, out CollectionState? state))
                 {
-                    if (node.Vector.Length != state!.Definition.VectorByteLength)
+                    if (node.VectorLength != state!.Definition.VectorByteLength)
                     {
                         throw new InvalidDataException("upsert vector length differs from the collection definition");
                     }

@@ -84,6 +84,15 @@ internal sealed class ByteWriter
 
     internal ByteWriter WriteBlob(ReadOnlySpan<byte> bytes) => WriteInt32(bytes.Length).WriteRaw(bytes);
 
+    internal ByteWriter WriteZeroBlob(int length)
+    {
+        WriteInt32(length);
+        Ensure(length);
+        _buffer.AsSpan(_length, length).Clear();
+        _length += length;
+        return this;
+    }
+
     internal ByteWriter WriteString(string value)
     {
         ArgumentNullException.ThrowIfNull(value);

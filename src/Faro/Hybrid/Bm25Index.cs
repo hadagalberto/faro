@@ -107,6 +107,61 @@ public sealed class Bm25Index
         }
     }
 
+    /// <summary>
+    /// Remaps document ids according to <paramref name="idMap"/> (dropping any document absent
+    /// from the map) while preserving exact term frequencies and document lengths.
+    /// </summary>
+    internal void RemapDocumentIds(IReadOnlyDictionary<int, int> idMap)
+    {
+        lock (_gate)
+        {
+            var newLengths = new Dictionary<int, int>(idMap.Count);
+            var newDocTerms = new Dictionary<int, Dictionary<string, int>>(idMap.Count);
+            var newPostings = new Dictionary<string, Dictionary<int, int>>(StringComparer.Ordinal);
+
+            foreach ((int oldId, int newId) in idMap)
+            {
+                if (!_docLengths.TryGetValue(oldId, out int length) ||
+                    !_docTerms.TryGetValue(oldId, out Dictionary<string, int>? terms))
+                {
+                    continue;
+                }
+
+                newLengths.Add(newId, length);
+                var clonedTerms = new Dictionary<string, int>(terms, StringComparer.Ordinal);
+                newDocTerms.Add(newId, clonedTerms);
+                foreach ((string token, int frequency) in clonedTerms)
+                {
+                    if (!newPostings.TryGetValue(token, out Dictionary<int, int>? postings))
+                    {
+                        postings = [];
+                        newPostings.Add(token, postings);
+                    }
+
+                    postings[newId] = frequency;
+                }
+            }
+
+            _docLengths.Clear();
+            foreach ((int id, int length) in newLengths)
+            {
+                _docLengths.Add(id, length);
+            }
+
+            _docTerms.Clear();
+            foreach ((int id, Dictionary<string, int> terms) in newDocTerms)
+            {
+                _docTerms.Add(id, terms);
+            }
+
+            _postings.Clear();
+            foreach ((string term, Dictionary<int, int> postings) in newPostings)
+            {
+                _postings.Add(term, postings);
+            }
+        }
+    }
+
     /// <summary>Gets the stored term frequency of one term in one document.</summary>
     /// <param name="docId">The document id.</param>
     /// <param name="token">The normalized term.</param>

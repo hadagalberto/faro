@@ -130,6 +130,70 @@ internal sealed class PayloadStore<T>
         }
     }
 
+    /// <summary>
+    /// Rebuilds all payload indexes, record storage and the BM25 index under dense renumbered ids.
+    /// </summary>
+    internal void ReindexDense(IReadOnlyDictionary<int, int> idMap)
+    {
+        lock (_gate)
+        {
+            var oldRecords = new Dictionary<int, PayloadRecord<T>>(_records);
+            _records.Clear();
+            _allIds.Clear();
+            _indexes.Clear();
+
+            foreach ((string name, PayloadSchema<T>.FieldDefinition definition) in _schema.Fields)
+            {
+                IPayloadIndex? index = definition.Kind switch
+                {
+                    FieldKind.Keyword or FieldKind.Tag => new TermIndex(),
+                    FieldKind.Numeric => new NumericIndex(),
+                    FieldKind.Bool => new BoolIndex(),
+                    FieldKind.Text => null,
+                    _ => throw new InvalidOperationException($"unsupported field kind {definition.Kind}"),
+                };
+
+                if (index is not null)
+                {
+                    _indexes.Add(name, index);
+                }
+            }
+
+            foreach ((int oldId, int newId) in idMap)
+            {
+                if (!oldRecords.TryGetValue(oldId, out PayloadRecord<T>? old))
+                {
+                    continue;
+                }
+
+                var remapped = new PayloadRecord<T>(newId, old.Payload, old.Serialized, (Dictionary<string, FieldValue>)old.Values);
+                _records[newId] = remapped;
+                _allIds.Add(newId);
+
+                foreach ((string name, FieldValue value) in remapped.Values)
+                {
+                    if (_indexes.TryGetValue(name, out IPayloadIndex? index))
+                    {
+                        switch (index)
+                        {
+                            case TermIndex term:
+                                term.Add(newId, value);
+                                break;
+                            case NumericIndex numeric:
+                                numeric.Add(newId, value.AsNumber());
+                                break;
+                            case BoolIndex boolean:
+                                boolean.Add(newId, value.AsBool());
+                                break;
+                        }
+                    }
+                }
+            }
+
+            TextIndex.RemapDocumentIds(idMap);
+        }
+    }
+
     internal bool TryGetPayload(int id, out T? payload)
     {
         lock (_gate)

@@ -228,6 +228,46 @@ public sealed class FlatIndex
     }
 
     /// <summary>
+    /// Searches multiple queries in parallel, returning one best-first result array per query in
+    /// the same order as <paramref name="queries"/>.
+    /// </summary>
+    /// <param name="queries">The query vectors; every entry must have length <see cref="Dimensions"/>.</param>
+    /// <param name="k">Maximum number of hits per query; must be positive.</param>
+    /// <returns>An array of result arrays, one per query.</returns>
+    public SearchResult[][] SearchBatch(IReadOnlyList<float[]> queries, int k)
+    {
+        ArgumentNullException.ThrowIfNull(queries);
+        if (k <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(k), k, "k must be positive.");
+        }
+
+        if (queries.Count == 0)
+        {
+            return [];
+        }
+
+        for (int i = 0; i < queries.Count; i++)
+        {
+            if (queries[i] is null)
+            {
+                throw new ArgumentException($"query at index {i} is null.", nameof(queries));
+            }
+
+            ValidateQuery(queries[i]);
+        }
+
+        if (queries.Count == 1)
+        {
+            return [Search(queries[0], k)];
+        }
+
+        var output = new SearchResult[queries.Count][];
+        Parallel.For(0, queries.Count, i => output[i] = Search(queries[i], k));
+        return output;
+    }
+
+    /// <summary>
     /// Searches for the nearest vectors, best first, writing into <paramref name="results"/> and
     /// returning the number of hits written (at most min(k, <see cref="Count"/>, results.Length)).
     /// This overload performs no allocations in steady state.

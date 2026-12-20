@@ -2,6 +2,8 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
 
 namespace Faro.Internal;
 
@@ -66,29 +68,37 @@ internal static class VectorKernels
 
         int n = a.Length;
         int i = 0;
-        var acc = Vector128<float>.Zero;
+        const int W = 4; // Vector128<float>.Count
+        var acc0 = Vector128<float>.Zero;
         ref float ra = ref MemoryMarshal.GetReference(a);
         ref float rb = ref MemoryMarshal.GetReference(b);
 
-        if (n >= Vector128<float>.Count)
+        if (n >= W * 4)
         {
-            for (; i <= n - Vector128<float>.Count; i += Vector128<float>.Count)
+            var acc1 = Vector128<float>.Zero;
+            var acc2 = Vector128<float>.Zero;
+            var acc3 = Vector128<float>.Zero;
+            int unrolledEnd = n - W * 4;
+            for (; i <= unrolledEnd; i += W * 4)
             {
-                var va = Vector128.LoadUnsafe(ref ra, (nuint)i);
-                var vb = Vector128.LoadUnsafe(ref rb, (nuint)i);
-                acc += va * vb;
+                acc0 = Fma128(Vector128.LoadUnsafe(ref ra, (nuint)i), Vector128.LoadUnsafe(ref rb, (nuint)i), acc0);
+                acc1 = Fma128(Vector128.LoadUnsafe(ref ra, (nuint)(i + W)), Vector128.LoadUnsafe(ref rb, (nuint)(i + W)), acc1);
+                acc2 = Fma128(Vector128.LoadUnsafe(ref ra, (nuint)(i + W * 2)), Vector128.LoadUnsafe(ref rb, (nuint)(i + W * 2)), acc2);
+                acc3 = Fma128(Vector128.LoadUnsafe(ref ra, (nuint)(i + W * 3)), Vector128.LoadUnsafe(ref rb, (nuint)(i + W * 3)), acc3);
             }
+
+            acc0 = (acc0 + acc1) + (acc2 + acc3);
         }
 
-        float sum = 0;
-        for (int e = 0; e < Vector128<float>.Count; e++)
+        for (; i <= n - W; i += W)
         {
-            sum += acc.GetElement(e);
+            acc0 = Fma128(Vector128.LoadUnsafe(ref ra, (nuint)i), Vector128.LoadUnsafe(ref rb, (nuint)i), acc0);
         }
 
+        float sum = Vector128.Sum(acc0);
         for (; i < n; i++)
         {
-            sum += a[i] * b[i];
+            sum += Unsafe.Add(ref ra, i) * Unsafe.Add(ref rb, i);
         }
 
         return float.IsFinite(sum) ? sum : DotScalar(a, b);
@@ -101,29 +111,37 @@ internal static class VectorKernels
 
         int n = a.Length;
         int i = 0;
-        var acc = Vector256<float>.Zero;
+        const int W = 8; // Vector256<float>.Count
+        var acc0 = Vector256<float>.Zero;
         ref float ra = ref MemoryMarshal.GetReference(a);
         ref float rb = ref MemoryMarshal.GetReference(b);
 
-        if (n >= Vector256<float>.Count)
+        if (n >= W * 4)
         {
-            for (; i <= n - Vector256<float>.Count; i += Vector256<float>.Count)
+            var acc1 = Vector256<float>.Zero;
+            var acc2 = Vector256<float>.Zero;
+            var acc3 = Vector256<float>.Zero;
+            int unrolledEnd = n - W * 4;
+            for (; i <= unrolledEnd; i += W * 4)
             {
-                var va = Vector256.LoadUnsafe(ref ra, (nuint)i);
-                var vb = Vector256.LoadUnsafe(ref rb, (nuint)i);
-                acc += va * vb;
+                acc0 = Fma256(Vector256.LoadUnsafe(ref ra, (nuint)i), Vector256.LoadUnsafe(ref rb, (nuint)i), acc0);
+                acc1 = Fma256(Vector256.LoadUnsafe(ref ra, (nuint)(i + W)), Vector256.LoadUnsafe(ref rb, (nuint)(i + W)), acc1);
+                acc2 = Fma256(Vector256.LoadUnsafe(ref ra, (nuint)(i + W * 2)), Vector256.LoadUnsafe(ref rb, (nuint)(i + W * 2)), acc2);
+                acc3 = Fma256(Vector256.LoadUnsafe(ref ra, (nuint)(i + W * 3)), Vector256.LoadUnsafe(ref rb, (nuint)(i + W * 3)), acc3);
             }
+
+            acc0 = (acc0 + acc1) + (acc2 + acc3);
         }
 
-        float sum = 0;
-        for (int e = 0; e < Vector256<float>.Count; e++)
+        for (; i <= n - W; i += W)
         {
-            sum += acc.GetElement(e);
+            acc0 = Fma256(Vector256.LoadUnsafe(ref ra, (nuint)i), Vector256.LoadUnsafe(ref rb, (nuint)i), acc0);
         }
 
+        float sum = Vector256.Sum(acc0);
         for (; i < n; i++)
         {
-            sum += a[i] * b[i];
+            sum += Unsafe.Add(ref ra, i) * Unsafe.Add(ref rb, i);
         }
 
         return float.IsFinite(sum) ? sum : DotScalar(a, b);
@@ -136,29 +154,37 @@ internal static class VectorKernels
 
         int n = a.Length;
         int i = 0;
-        var acc = Vector512<float>.Zero;
+        const int W = 16; // Vector512<float>.Count
+        var acc0 = Vector512<float>.Zero;
         ref float ra = ref MemoryMarshal.GetReference(a);
         ref float rb = ref MemoryMarshal.GetReference(b);
 
-        if (n >= Vector512<float>.Count)
+        if (n >= W * 4)
         {
-            for (; i <= n - Vector512<float>.Count; i += Vector512<float>.Count)
+            var acc1 = Vector512<float>.Zero;
+            var acc2 = Vector512<float>.Zero;
+            var acc3 = Vector512<float>.Zero;
+            int unrolledEnd = n - W * 4;
+            for (; i <= unrolledEnd; i += W * 4)
             {
-                var va = Vector512.LoadUnsafe(ref ra, (nuint)i);
-                var vb = Vector512.LoadUnsafe(ref rb, (nuint)i);
-                acc += va * vb;
+                acc0 = Fma512(Vector512.LoadUnsafe(ref ra, (nuint)i), Vector512.LoadUnsafe(ref rb, (nuint)i), acc0);
+                acc1 = Fma512(Vector512.LoadUnsafe(ref ra, (nuint)(i + W)), Vector512.LoadUnsafe(ref rb, (nuint)(i + W)), acc1);
+                acc2 = Fma512(Vector512.LoadUnsafe(ref ra, (nuint)(i + W * 2)), Vector512.LoadUnsafe(ref rb, (nuint)(i + W * 2)), acc2);
+                acc3 = Fma512(Vector512.LoadUnsafe(ref ra, (nuint)(i + W * 3)), Vector512.LoadUnsafe(ref rb, (nuint)(i + W * 3)), acc3);
             }
+
+            acc0 = (acc0 + acc1) + (acc2 + acc3);
         }
 
-        float sum = 0;
-        for (int e = 0; e < Vector512<float>.Count; e++)
+        for (; i <= n - W; i += W)
         {
-            sum += acc.GetElement(e);
+            acc0 = Fma512(Vector512.LoadUnsafe(ref ra, (nuint)i), Vector512.LoadUnsafe(ref rb, (nuint)i), acc0);
         }
 
+        float sum = Vector512.Sum(acc0);
         for (; i < n; i++)
         {
-            sum += a[i] * b[i];
+            sum += Unsafe.Add(ref ra, i) * Unsafe.Add(ref rb, i);
         }
 
         return float.IsFinite(sum) ? sum : DotScalar(a, b);
@@ -202,27 +228,42 @@ internal static class VectorKernels
     {
         int n = v.Length;
         int i = 0;
-        var acc = Vector128<float>.Zero;
+        const int W = 4;
+        var acc0 = Vector128<float>.Zero;
         ref float rv = ref MemoryMarshal.GetReference(v);
 
-        if (n >= Vector128<float>.Count)
+        if (n >= W * 4)
         {
-            for (; i <= n - Vector128<float>.Count; i += Vector128<float>.Count)
+            var acc1 = Vector128<float>.Zero;
+            var acc2 = Vector128<float>.Zero;
+            var acc3 = Vector128<float>.Zero;
+            int unrolledEnd = n - W * 4;
+            for (; i <= unrolledEnd; i += W * 4)
             {
-                var vv = Vector128.LoadUnsafe(ref rv, (nuint)i);
-                acc += vv * vv;
+                var v0 = Vector128.LoadUnsafe(ref rv, (nuint)i);
+                var v1 = Vector128.LoadUnsafe(ref rv, (nuint)(i + W));
+                var v2 = Vector128.LoadUnsafe(ref rv, (nuint)(i + W * 2));
+                var v3 = Vector128.LoadUnsafe(ref rv, (nuint)(i + W * 3));
+                acc0 = Fma128(v0, v0, acc0);
+                acc1 = Fma128(v1, v1, acc1);
+                acc2 = Fma128(v2, v2, acc2);
+                acc3 = Fma128(v3, v3, acc3);
             }
+
+            acc0 = (acc0 + acc1) + (acc2 + acc3);
         }
 
-        float sum = 0;
-        for (int e = 0; e < Vector128<float>.Count; e++)
+        for (; i <= n - W; i += W)
         {
-            sum += acc.GetElement(e);
+            var vv = Vector128.LoadUnsafe(ref rv, (nuint)i);
+            acc0 = Fma128(vv, vv, acc0);
         }
 
+        float sum = Vector128.Sum(acc0);
         for (; i < n; i++)
         {
-            sum += v[i] * v[i];
+            float x = Unsafe.Add(ref rv, i);
+            sum += x * x;
         }
 
         return sum;
@@ -233,27 +274,42 @@ internal static class VectorKernels
     {
         int n = v.Length;
         int i = 0;
-        var acc = Vector256<float>.Zero;
+        const int W = 8;
+        var acc0 = Vector256<float>.Zero;
         ref float rv = ref MemoryMarshal.GetReference(v);
 
-        if (n >= Vector256<float>.Count)
+        if (n >= W * 4)
         {
-            for (; i <= n - Vector256<float>.Count; i += Vector256<float>.Count)
+            var acc1 = Vector256<float>.Zero;
+            var acc2 = Vector256<float>.Zero;
+            var acc3 = Vector256<float>.Zero;
+            int unrolledEnd = n - W * 4;
+            for (; i <= unrolledEnd; i += W * 4)
             {
-                var vv = Vector256.LoadUnsafe(ref rv, (nuint)i);
-                acc += vv * vv;
+                var v0 = Vector256.LoadUnsafe(ref rv, (nuint)i);
+                var v1 = Vector256.LoadUnsafe(ref rv, (nuint)(i + W));
+                var v2 = Vector256.LoadUnsafe(ref rv, (nuint)(i + W * 2));
+                var v3 = Vector256.LoadUnsafe(ref rv, (nuint)(i + W * 3));
+                acc0 = Fma256(v0, v0, acc0);
+                acc1 = Fma256(v1, v1, acc1);
+                acc2 = Fma256(v2, v2, acc2);
+                acc3 = Fma256(v3, v3, acc3);
             }
+
+            acc0 = (acc0 + acc1) + (acc2 + acc3);
         }
 
-        float sum = 0;
-        for (int e = 0; e < Vector256<float>.Count; e++)
+        for (; i <= n - W; i += W)
         {
-            sum += acc.GetElement(e);
+            var vv = Vector256.LoadUnsafe(ref rv, (nuint)i);
+            acc0 = Fma256(vv, vv, acc0);
         }
 
+        float sum = Vector256.Sum(acc0);
         for (; i < n; i++)
         {
-            sum += v[i] * v[i];
+            float x = Unsafe.Add(ref rv, i);
+            sum += x * x;
         }
 
         return sum;
@@ -264,27 +320,42 @@ internal static class VectorKernels
     {
         int n = v.Length;
         int i = 0;
-        var acc = Vector512<float>.Zero;
+        const int W = 16;
+        var acc0 = Vector512<float>.Zero;
         ref float rv = ref MemoryMarshal.GetReference(v);
 
-        if (n >= Vector512<float>.Count)
+        if (n >= W * 4)
         {
-            for (; i <= n - Vector512<float>.Count; i += Vector512<float>.Count)
+            var acc1 = Vector512<float>.Zero;
+            var acc2 = Vector512<float>.Zero;
+            var acc3 = Vector512<float>.Zero;
+            int unrolledEnd = n - W * 4;
+            for (; i <= unrolledEnd; i += W * 4)
             {
-                var vv = Vector512.LoadUnsafe(ref rv, (nuint)i);
-                acc += vv * vv;
+                var v0 = Vector512.LoadUnsafe(ref rv, (nuint)i);
+                var v1 = Vector512.LoadUnsafe(ref rv, (nuint)(i + W));
+                var v2 = Vector512.LoadUnsafe(ref rv, (nuint)(i + W * 2));
+                var v3 = Vector512.LoadUnsafe(ref rv, (nuint)(i + W * 3));
+                acc0 = Fma512(v0, v0, acc0);
+                acc1 = Fma512(v1, v1, acc1);
+                acc2 = Fma512(v2, v2, acc2);
+                acc3 = Fma512(v3, v3, acc3);
             }
+
+            acc0 = (acc0 + acc1) + (acc2 + acc3);
         }
 
-        float sum = 0;
-        for (int e = 0; e < Vector512<float>.Count; e++)
+        for (; i <= n - W; i += W)
         {
-            sum += acc.GetElement(e);
+            var vv = Vector512.LoadUnsafe(ref rv, (nuint)i);
+            acc0 = Fma512(vv, vv, acc0);
         }
 
+        float sum = Vector512.Sum(acc0);
         for (; i < n; i++)
         {
-            sum += v[i] * v[i];
+            float x = Unsafe.Add(ref rv, i);
+            sum += x * x;
         }
 
         return sum;
@@ -333,28 +404,42 @@ internal static class VectorKernels
 
         int n = a.Length;
         int i = 0;
-        var acc = Vector128<float>.Zero;
+        const int W = 4;
+        var acc0 = Vector128<float>.Zero;
         ref float ra = ref MemoryMarshal.GetReference(a);
         ref float rb = ref MemoryMarshal.GetReference(b);
 
-        if (n >= Vector128<float>.Count)
+        if (n >= W * 4)
         {
-            for (; i <= n - Vector128<float>.Count; i += Vector128<float>.Count)
+            var acc1 = Vector128<float>.Zero;
+            var acc2 = Vector128<float>.Zero;
+            var acc3 = Vector128<float>.Zero;
+            int unrolledEnd = n - W * 4;
+            for (; i <= unrolledEnd; i += W * 4)
             {
-                var d = Vector128.LoadUnsafe(ref ra, (nuint)i) - Vector128.LoadUnsafe(ref rb, (nuint)i);
-                acc += d * d;
+                var d0 = Vector128.LoadUnsafe(ref ra, (nuint)i) - Vector128.LoadUnsafe(ref rb, (nuint)i);
+                var d1 = Vector128.LoadUnsafe(ref ra, (nuint)(i + W)) - Vector128.LoadUnsafe(ref rb, (nuint)(i + W));
+                var d2 = Vector128.LoadUnsafe(ref ra, (nuint)(i + W * 2)) - Vector128.LoadUnsafe(ref rb, (nuint)(i + W * 2));
+                var d3 = Vector128.LoadUnsafe(ref ra, (nuint)(i + W * 3)) - Vector128.LoadUnsafe(ref rb, (nuint)(i + W * 3));
+                acc0 = Fma128(d0, d0, acc0);
+                acc1 = Fma128(d1, d1, acc1);
+                acc2 = Fma128(d2, d2, acc2);
+                acc3 = Fma128(d3, d3, acc3);
             }
+
+            acc0 = (acc0 + acc1) + (acc2 + acc3);
         }
 
-        float sum = 0;
-        for (int e = 0; e < Vector128<float>.Count; e++)
+        for (; i <= n - W; i += W)
         {
-            sum += acc.GetElement(e);
+            var d = Vector128.LoadUnsafe(ref ra, (nuint)i) - Vector128.LoadUnsafe(ref rb, (nuint)i);
+            acc0 = Fma128(d, d, acc0);
         }
 
+        float sum = Vector128.Sum(acc0);
         for (; i < n; i++)
         {
-            float d = a[i] - b[i];
+            float d = Unsafe.Add(ref ra, i) - Unsafe.Add(ref rb, i);
             sum += d * d;
         }
 
@@ -368,28 +453,42 @@ internal static class VectorKernels
 
         int n = a.Length;
         int i = 0;
-        var acc = Vector256<float>.Zero;
+        const int W = 8;
+        var acc0 = Vector256<float>.Zero;
         ref float ra = ref MemoryMarshal.GetReference(a);
         ref float rb = ref MemoryMarshal.GetReference(b);
 
-        if (n >= Vector256<float>.Count)
+        if (n >= W * 4)
         {
-            for (; i <= n - Vector256<float>.Count; i += Vector256<float>.Count)
+            var acc1 = Vector256<float>.Zero;
+            var acc2 = Vector256<float>.Zero;
+            var acc3 = Vector256<float>.Zero;
+            int unrolledEnd = n - W * 4;
+            for (; i <= unrolledEnd; i += W * 4)
             {
-                var d = Vector256.LoadUnsafe(ref ra, (nuint)i) - Vector256.LoadUnsafe(ref rb, (nuint)i);
-                acc += d * d;
+                var d0 = Vector256.LoadUnsafe(ref ra, (nuint)i) - Vector256.LoadUnsafe(ref rb, (nuint)i);
+                var d1 = Vector256.LoadUnsafe(ref ra, (nuint)(i + W)) - Vector256.LoadUnsafe(ref rb, (nuint)(i + W));
+                var d2 = Vector256.LoadUnsafe(ref ra, (nuint)(i + W * 2)) - Vector256.LoadUnsafe(ref rb, (nuint)(i + W * 2));
+                var d3 = Vector256.LoadUnsafe(ref ra, (nuint)(i + W * 3)) - Vector256.LoadUnsafe(ref rb, (nuint)(i + W * 3));
+                acc0 = Fma256(d0, d0, acc0);
+                acc1 = Fma256(d1, d1, acc1);
+                acc2 = Fma256(d2, d2, acc2);
+                acc3 = Fma256(d3, d3, acc3);
             }
+
+            acc0 = (acc0 + acc1) + (acc2 + acc3);
         }
 
-        float sum = 0;
-        for (int e = 0; e < Vector256<float>.Count; e++)
+        for (; i <= n - W; i += W)
         {
-            sum += acc.GetElement(e);
+            var d = Vector256.LoadUnsafe(ref ra, (nuint)i) - Vector256.LoadUnsafe(ref rb, (nuint)i);
+            acc0 = Fma256(d, d, acc0);
         }
 
+        float sum = Vector256.Sum(acc0);
         for (; i < n; i++)
         {
-            float d = a[i] - b[i];
+            float d = Unsafe.Add(ref ra, i) - Unsafe.Add(ref rb, i);
             sum += d * d;
         }
 
@@ -403,33 +502,71 @@ internal static class VectorKernels
 
         int n = a.Length;
         int i = 0;
-        var acc = Vector512<float>.Zero;
+        const int W = 16;
+        var acc0 = Vector512<float>.Zero;
         ref float ra = ref MemoryMarshal.GetReference(a);
         ref float rb = ref MemoryMarshal.GetReference(b);
 
-        if (n >= Vector512<float>.Count)
+        if (n >= W * 4)
         {
-            for (; i <= n - Vector512<float>.Count; i += Vector512<float>.Count)
+            var acc1 = Vector512<float>.Zero;
+            var acc2 = Vector512<float>.Zero;
+            var acc3 = Vector512<float>.Zero;
+            int unrolledEnd = n - W * 4;
+            for (; i <= unrolledEnd; i += W * 4)
             {
-                var d = Vector512.LoadUnsafe(ref ra, (nuint)i) - Vector512.LoadUnsafe(ref rb, (nuint)i);
-                acc += d * d;
+                var d0 = Vector512.LoadUnsafe(ref ra, (nuint)i) - Vector512.LoadUnsafe(ref rb, (nuint)i);
+                var d1 = Vector512.LoadUnsafe(ref ra, (nuint)(i + W)) - Vector512.LoadUnsafe(ref rb, (nuint)(i + W));
+                var d2 = Vector512.LoadUnsafe(ref ra, (nuint)(i + W * 2)) - Vector512.LoadUnsafe(ref rb, (nuint)(i + W * 2));
+                var d3 = Vector512.LoadUnsafe(ref ra, (nuint)(i + W * 3)) - Vector512.LoadUnsafe(ref rb, (nuint)(i + W * 3));
+                acc0 = Fma512(d0, d0, acc0);
+                acc1 = Fma512(d1, d1, acc1);
+                acc2 = Fma512(d2, d2, acc2);
+                acc3 = Fma512(d3, d3, acc3);
             }
+
+            acc0 = (acc0 + acc1) + (acc2 + acc3);
         }
 
-        float sum = 0;
-        for (int e = 0; e < Vector512<float>.Count; e++)
+        for (; i <= n - W; i += W)
         {
-            sum += acc.GetElement(e);
+            var d = Vector512.LoadUnsafe(ref ra, (nuint)i) - Vector512.LoadUnsafe(ref rb, (nuint)i);
+            acc0 = Fma512(d, d, acc0);
         }
 
+        float sum = Vector512.Sum(acc0);
         for (; i < n; i++)
         {
-            float d = a[i] - b[i];
+            float d = Unsafe.Add(ref ra, i) - Unsafe.Add(ref rb, i);
             sum += d * d;
         }
 
         return sum;
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> Fma128(Vector128<float> a, Vector128<float> b, Vector128<float> acc)
+    {
+        if (Fma.IsSupported)
+        {
+            return Fma.MultiplyAdd(a, b, acc);
+        }
+
+        if (AdvSimd.IsSupported)
+        {
+            return AdvSimd.FusedMultiplyAdd(acc, a, b);
+        }
+
+        return acc + (a * b);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<float> Fma256(Vector256<float> a, Vector256<float> b, Vector256<float> acc) =>
+        Fma.IsSupported ? Fma.MultiplyAdd(a, b, acc) : acc + (a * b);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<float> Fma512(Vector512<float> a, Vector512<float> b, Vector512<float> acc) =>
+        Avx512F.IsSupported ? Avx512F.FusedMultiplyAdd(a, b, acc) : acc + (a * b);
 
     /// <summary>
     /// Returns the cosine distance <c>1 - a·b/(|a||b|)</c>, in [0, 2]. A vector with zero norm

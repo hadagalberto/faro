@@ -49,6 +49,12 @@ internal sealed unsafe class MappedVectorRegion : IDisposable
 
     internal bool IsDisposed => _disposed;
 
+    internal ReadOnlySpan<byte> Bytes(long byteOffset, int byteCount)
+    {
+        Validate(byteOffset, byteCount, sizeof(byte));
+        return new ReadOnlySpan<byte>(_base + byteOffset, byteCount);
+    }
+
     internal ReadOnlySpan<float> Floats(long byteOffset, int count)
     {
         Validate(byteOffset, count, sizeof(float));

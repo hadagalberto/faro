@@ -3,6 +3,7 @@ namespace Faro.Payload;
 /// <summary>Marker for an inverted index over one payload field.</summary>
 internal interface IPayloadIndex
 {
+    HashSet<int> AllIds();
 }
 
 /// <summary>
@@ -11,6 +12,7 @@ internal interface IPayloadIndex
 internal sealed class TermIndex : IPayloadIndex
 {
     private readonly Dictionary<string, HashSet<int>> _postings = new(StringComparer.Ordinal);
+    private readonly List<string> _sortedTerms = [];
 
     internal void Add(int id, FieldValue value)
     {
@@ -63,12 +65,102 @@ internal sealed class TermIndex : IPayloadIndex
         return result;
     }
 
+    internal HashSet<int> GetAll(string[] values)
+    {
+        if (values.Length == 0)
+        {
+            return [];
+        }
+
+        var sets = new HashSet<int>[values.Length];
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (!_postings.TryGetValue(values[i], out HashSet<int>? ids) || ids.Count == 0)
+            {
+                return [];
+            }
+
+            sets[i] = ids;
+        }
+
+        // Start from the smallest posting list to minimize intersection work.
+        int smallest = 0;
+        for (int i = 1; i < sets.Length; i++)
+        {
+            if (sets[i].Count < sets[smallest].Count)
+            {
+                smallest = i;
+            }
+        }
+
+        var result = new HashSet<int>(sets[smallest]);
+        for (int i = 0; i < sets.Length; i++)
+        {
+            if (i == smallest)
+            {
+                continue;
+            }
+
+            result.IntersectWith(sets[i]);
+            if (result.Count == 0)
+            {
+                break;
+            }
+        }
+
+        return result;
+    }
+
+    internal HashSet<int> GetPrefix(string prefix)
+    {
+        if (prefix.Length == 0)
+        {
+            return AllIds();
+        }
+
+        int index = _sortedTerms.BinarySearch(prefix, StringComparer.Ordinal);
+        if (index < 0)
+        {
+            index = ~index;
+        }
+
+        var result = new HashSet<int>();
+        for (int i = index; i < _sortedTerms.Count; i++)
+        {
+            string term = _sortedTerms[i];
+            if (!term.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            result.UnionWith(_postings[term]);
+        }
+
+        return result;
+    }
+
+    public HashSet<int> AllIds()
+    {
+        var result = new HashSet<int>();
+        foreach (HashSet<int> ids in _postings.Values)
+        {
+            result.UnionWith(ids);
+        }
+
+        return result;
+    }
+
     private void AddValue(string value, int id)
     {
         if (!_postings.TryGetValue(value, out HashSet<int>? ids))
         {
             ids = [];
             _postings.Add(value, ids);
+            int insertAt = _sortedTerms.BinarySearch(value, StringComparer.Ordinal);
+            if (insertAt < 0)
+            {
+                _sortedTerms.Insert(~insertAt, value);
+            }
         }
 
         ids.Add(id);
@@ -82,18 +174,24 @@ internal sealed class TermIndex : IPayloadIndex
             if (ids.Count == 0)
             {
                 _postings.Remove(value);
+                int removeAt = _sortedTerms.BinarySearch(value, StringComparer.Ordinal);
+                if (removeAt >= 0)
+                {
+                    _sortedTerms.RemoveAt(removeAt);
+                }
             }
         }
     }
 }
 
 /// <summary>
-/// Ordered index for numeric fields. Keys are kept sorted so a range scan stops as soon as the
-/// upper bound is passed instead of visiting the whole vocabulary.
+/// Ordered index for numeric fields. Distinct keys are kept in a sorted list so range queries
+/// jump directly to the lower bound with binary search in O(log V + K) time.
 /// </summary>
 internal sealed class NumericIndex : IPayloadIndex
 {
-    private readonly SortedDictionary<double, HashSet<int>> _values = new();
+    private readonly Dictionary<double, HashSet<int>> _values = new();
+    private readonly List<double> _sortedKeys = [];
 
     internal void Add(int id, double value)
     {
@@ -103,10 +201,21 @@ internal sealed class NumericIndex : IPayloadIndex
             return;
         }
 
+        // Normalize -0.0 to +0.0 so dictionary lookup and BinarySearch always agree.
+        if (value == 0.0)
+        {
+            value = 0.0;
+        }
+
         if (!_values.TryGetValue(value, out HashSet<int>? ids))
         {
             ids = [];
             _values.Add(value, ids);
+            int insertAt = _sortedKeys.BinarySearch(value);
+            if (insertAt < 0)
+            {
+                _sortedKeys.Insert(~insertAt, value);
+            }
         }
 
         ids.Add(id);
@@ -114,7 +223,17 @@ internal sealed class NumericIndex : IPayloadIndex
 
     internal void Remove(int id, double value)
     {
-        if (double.IsNaN(value) || !_values.TryGetValue(value, out HashSet<int>? ids))
+        if (double.IsNaN(value))
+        {
+            return;
+        }
+
+        if (value == 0.0)
+        {
+            value = 0.0;
+        }
+
+        if (!_values.TryGetValue(value, out HashSet<int>? ids))
         {
             return;
         }
@@ -123,31 +242,67 @@ internal sealed class NumericIndex : IPayloadIndex
         if (ids.Count == 0)
         {
             _values.Remove(value);
+            int removeAt = _sortedKeys.BinarySearch(value);
+            if (removeAt >= 0)
+            {
+                _sortedKeys.RemoveAt(removeAt);
+            }
         }
     }
 
-    internal HashSet<int> Get(double value) =>
-        !double.IsNaN(value) && _values.TryGetValue(value, out HashSet<int>? ids)
-            ? new HashSet<int>(ids)
-            : [];
+    internal HashSet<int> Get(double value)
+    {
+        if (double.IsNaN(value))
+        {
+            return [];
+        }
+
+        if (value == 0.0)
+        {
+            value = 0.0;
+        }
+
+        return _values.TryGetValue(value, out HashSet<int>? ids) ? new HashSet<int>(ids) : [];
+    }
 
     internal HashSet<int> Range(double min, double max, bool includeMin, bool includeMax)
     {
-        var result = new HashSet<int>();
-        foreach ((double value, HashSet<int> ids) in _values)
+        if (_sortedKeys.Count == 0)
         {
-            bool aboveMin = includeMin ? value >= min : value > min;
-            if (!aboveMin)
-            {
-                continue;
-            }
+            return [];
+        }
 
+        int i = _sortedKeys.BinarySearch(min);
+        if (i < 0)
+        {
+            i = ~i;
+        }
+        else if (!includeMin)
+        {
+            i++;
+        }
+
+        var result = new HashSet<int>();
+        for (; i < _sortedKeys.Count; i++)
+        {
+            double value = _sortedKeys[i];
             bool belowMax = includeMax ? value <= max : value < max;
             if (!belowMax)
             {
                 break;
             }
 
+            result.UnionWith(_values[value]);
+        }
+
+        return result;
+    }
+
+    public HashSet<int> AllIds()
+    {
+        var result = new HashSet<int>();
+        foreach (HashSet<int> ids in _values.Values)
+        {
             result.UnionWith(ids);
         }
 
@@ -166,6 +321,14 @@ internal sealed class BoolIndex : IPayloadIndex
     internal void Remove(int id, bool value) => (value ? _true : _false).Remove(id);
 
     internal HashSet<int> Get(bool value) => new(value ? _true : _false);
+
+    public HashSet<int> AllIds()
+    {
+        var result = new HashSet<int>(_true.Count + _false.Count);
+        result.UnionWith(_true);
+        result.UnionWith(_false);
+        return result;
+    }
 }
 
 /// <summary>
@@ -183,6 +346,16 @@ internal sealed class FilterIndexView
     internal HashSet<int> AllIds { get; }
 
     internal void Add(string field, IPayloadIndex index) => _indexes.Add(field, index);
+
+    internal IPayloadIndex Any(string field)
+    {
+        if (!_indexes.TryGetValue(field, out IPayloadIndex? index))
+        {
+            throw new ArgumentException($"payload field '{field}' is not declared in this schema", nameof(field));
+        }
+
+        return index;
+    }
 
     internal TermIndex Term(string field) => Get<TermIndex>(field, FieldKind.Keyword);
 

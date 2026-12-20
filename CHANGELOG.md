@@ -2,6 +2,29 @@
 
 All notable changes to Faro are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- Maximal Marginal Relevance (MMR) diversified search: `FaroCollection<T>.SearchMmr(...)` and `FaroDbCollection<TKey, TPayload>.SearchMmr` / `SearchMmrAsync` rerank a candidate pool (`fetchK`) with configurable relevance-vs-diversity weight (`lambda`) across all four distance metrics, supporting payload filters and memory-mapped checkpoints.
+- New payload filter operators: `Filter.Prefix(field, prefix)` (binary-searched ordinal prefix match on keyword/tag fields), `Filter.AllTags(field, params string[])` (conjunctive tag match) and `Filter.Exists(field)` (non-empty/present field match, composable with `!`).
+- Production operability on `FaroDb`:
+  - `FaroOptions.AutoCheckpointWalBytes` and `FaroOptions.AutoCheckpointRecords` (opt-in automatic checkpointing after writes once WAL thresholds are reached).
+  - `FaroDb.GetStats()` returning `FaroDbStats` and per-collection `CollectionStats` (checkpoint/WAL sizes, WAL records since checkpoint, generation, live/slot/tombstone counts and BM25 vocabulary size, including unopened persisted collections).
+  - `FaroDb.BackupTo` / `BackupToAsync` for online, crash-consistent standalone checkpoint copies (for both file-backed and in-memory databases, preserving or overriding encryption keys).
+  - `FaroDb.Vacuum(erase)` / `VacuumAsync` for dense internal ID compaction: drops all tombstone slots across opened and unopened collections, rebuilds HNSW/payload/BM25 indexes and shrinks the checkpoint file on disk (optionally securely zero-erasing old blocks when `erase: true`).
+- Batch vector search (`SearchBatch` / `SearchBatchAsync`) on `FlatIndex`, `HnswIndex`, `FaroCollection<T>` and `FaroDbCollection<TKey, TPayload>`, plus `FaroSearchOptions` with inclusive metric-aware `ScoreThreshold`.
+
+### Changed
+
+- Memory-mapped persistence no longer duplicates checkpoint vectors on the managed heap: `DatabaseState` (`PersistedNode`) now references the live `MappedVectorRegion` directly after open/checkpoint and detaches cleanly on `Rekey` to encrypted mode, while tombstones allocate zero vector bytes in memory.
+
+- HNSW search and SIMD kernel performance:
+  - Upper-layer search (`layer > 0`) now uses zero-heap, zero-visited-set greedy descent (`ef = 1`, Algorithm 5) instead of running a full `efSearch` beam on every upper layer.
+  - Unquantized layer-0 search (`SearchLayer0Direct`) writes `(id, score)` results straight from the beam heap without discarding and recomputing full-precision scores for every candidate.
+  - Float SIMD kernels (`VectorKernels`: `Dot`, `SumSquares`, `EuclideanSquared` across `Vector128`/`Vector256`/`Vector512`) now use 4x unrolled accumulators with hardware FMA (`Fma`/`Avx512F`/`AdvSimd`) and `Vector*.Sum`.
+- `NumericIndex.Range` now uses O(log V + K) binary search over sorted distinct keys instead of scanning from the minimum value; `TermIndex` maintains sorted terms for O(log V + K) prefix lookup and intersects `AllTags` from the smallest posting list first.
+
 ## [0.8.3] — 2026-12-17
 
 ### Changed

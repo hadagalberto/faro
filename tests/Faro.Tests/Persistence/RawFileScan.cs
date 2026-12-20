@@ -24,7 +24,23 @@ internal static class RawFileScan
                 continue;
             }
 
-            if (ReadShared(file).AsSpan().IndexOf(pattern) >= 0)
+            byte[] bytes;
+            try
+            {
+                bytes = ReadShared(file);
+            }
+            catch (FileNotFoundException) when (!File.Exists(file))
+            {
+                // On Windows, ReplaceFileW can briefly leave a delete-pending *.tmp entry visible
+                // to Directory.GetFiles that vanishes before FileStream opens it.
+                continue;
+            }
+            catch (UnauthorizedAccessException) when (!File.Exists(file))
+            {
+                continue;
+            }
+
+            if (bytes.AsSpan().IndexOf(pattern) >= 0)
             {
                 matches.Add(Path.GetFileName(file));
             }

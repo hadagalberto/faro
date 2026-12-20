@@ -20,6 +20,27 @@ internal sealed class CollectionState
 
     internal int NextId { get; private set; }
 
+    internal (int LiveCount, int TotalSlots, int TombstoneCount) GetCounts()
+    {
+        lock (_gate)
+        {
+            int live = _records.Count;
+            int totalSlots = NextId;
+            int tombstones = 0;
+            foreach (PersistedNode node in _nodes.Values)
+            {
+                if (node.Deleted)
+                {
+                    tombstones++;
+                }
+            }
+
+            // Include hole slots (ids below totalSlots not present in _nodes) in tombstone count.
+            tombstones += Math.Max(0, totalSlots - _nodes.Count);
+            return (live, totalSlots, tombstones);
+        }
+    }
+
     internal PersistedNode[] SnapshotNodes()
     {
         lock (_gate)
@@ -115,6 +136,120 @@ internal sealed class CollectionState
                 _keyToId[record.KeyToken] = record.InternalId;
             }
         }
+    }
+
+    /// <summary>
+    /// Drops duplicate heap vector copies for nodes present in the memory-mapped checkpoint.
+    /// </summary>
+    internal void BindMappedVectors(MappedVectorRegion region, IReadOnlyDictionary<int, long> offsets)
+    {
+        lock (_gate)
+        {
+            foreach ((int id, long offset) in offsets)
+            {
+                if (_nodes.TryGetValue(id, out PersistedNode? node))
+                {
+                    _nodes[id] = node.BindToMapping(region, offset);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Materializes every mapped vector back into a heap array before the memory map is released
+    /// (for example when switching to encryption via <see cref="FaroDb.Rekey"/>).
+    /// </summary>
+    internal void DetachMappedVectors()
+    {
+        lock (_gate)
+        {
+            foreach (int id in _nodes.Keys.ToArray())
+            {
+                PersistedNode node = _nodes[id];
+                if (node.IsMappedVector)
+                {
+                    _nodes[id] = node.DetachFromMapping();
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Compacts an unopened collection in place by renumbering live records densely from 0 and
+    /// remapping surviving graph links. Tombstones are dropped and vector bytes are detached so a
+    /// subsequent checkpoint write can shrink the file safely.
+    /// </summary>
+    internal void VacuumUnopened()
+    {
+        lock (_gate)
+        {
+            PersistedRecord[] liveRecords = new PersistedRecord[_records.Count];
+            int idx = 0;
+            foreach (PersistedRecord record in _records.Values)
+            {
+                liveRecords[idx++] = record;
+            }
+
+            Array.Sort(liveRecords, static (a, b) => a.InternalId.CompareTo(b.InternalId));
+
+            var idMap = new Dictionary<int, int>(liveRecords.Length);
+            for (int newId = 0; newId < liveRecords.Length; newId++)
+            {
+                idMap[liveRecords[newId].InternalId] = newId;
+            }
+
+            var denseNodes = new PersistedNode[liveRecords.Length];
+            var denseRecords = new PersistedRecord[liveRecords.Length];
+            for (int newId = 0; newId < liveRecords.Length; newId++)
+            {
+                PersistedRecord oldRecord = liveRecords[newId];
+                PersistedNode oldNode = _nodes[oldRecord.InternalId];
+                denseNodes[newId] = new PersistedNode(
+                    newId,
+                    oldNode.Level,
+                    deleted: false,
+                    oldNode.VectorSpan.ToArray(),
+                    RemapLayers(oldNode.Neighbors, idMap),
+                    RemapLayers(oldNode.Backbone, idMap));
+                denseRecords[newId] = new PersistedRecord(newId, oldRecord.Key, oldRecord.Payload);
+            }
+
+            _nodes.Clear();
+            _records.Clear();
+            _keyToId.Clear();
+            NextId = denseNodes.Length;
+            foreach (PersistedNode node in denseNodes)
+            {
+                _nodes[node.Id] = node;
+            }
+
+            foreach (PersistedRecord record in denseRecords)
+            {
+                _records[record.InternalId] = record;
+                _keyToId[record.KeyToken] = record.InternalId;
+            }
+        }
+    }
+
+    private static int[][] RemapLayers(int[][] layers, Dictionary<int, int> idMap)
+    {
+        var remapped = new int[layers.Length][];
+        for (int i = 0; i < layers.Length; i++)
+        {
+            int[] source = layers[i];
+            var kept = new List<int>(source.Length);
+            for (int j = 0; j < source.Length; j++)
+            {
+                if (idMap.TryGetValue(source[j], out int target))
+                {
+                    kept.Add(target);
+                }
+            }
+
+            remapped[i] = kept.ToArray();
+        }
+
+        return remapped;
     }
 }
 

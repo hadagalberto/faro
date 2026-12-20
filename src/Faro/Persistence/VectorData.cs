@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace Faro.Persistence;
 
 /// <summary>
@@ -50,6 +52,7 @@ internal sealed class VectorData
 
     internal ReadOnlySpan<float> Floats
     {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
             if (_isBits)
@@ -65,6 +68,7 @@ internal sealed class VectorData
 
     internal ReadOnlySpan<ulong> Bits
     {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
             if (!_isBits)

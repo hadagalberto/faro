@@ -156,7 +156,7 @@ HybridResult[] hybrid = docs.HybridSearch(
 internal sealed partial class DocContext : JsonSerializerContext { }
 ```
 
-Filtros são imutáveis e combináveis com `&`, `|` e `!`. O planejador usa a seletividade estimada dos índices de payload: filtros estreitos são pontuados exatamente sobre os candidatos; filtros amplos traversam o grafo com o predicado aplicado durante a busca e `ef` adaptativo. O tokenizador do BM25 normaliza Unicode, remove acentos ("ação" casa com "acao") e stopwords en/pt. A fusão usa RRF (Cormack et al., 2009) ou combinação ponderada.
+Filtros são imutáveis e combináveis com `&`, `|` e `!`, suportando `Eq`, `Range`/`Gt`/`Ge`/`Lt`/`Le`, `In`, `Prefix` (prefixo ordinal em keywords/tags), `AllTags` (todas as tags obrigatórias) e `Exists`. O planejador usa a seletividade estimada dos índices de payload: filtros estreitos são pontuados exatamente sobre os candidatos; filtros amplos traversam o grafo com o predicado aplicado durante a busca e `ef` adaptativo. `FaroSearchOptions` permite corte por `ScoreThreshold`, `SearchBatch` executa várias consultas em paralelo reaproveitando a avaliação do filtro e `SearchMmr` diversifica resultados com Maximal Marginal Relevance para RAG. O tokenizador do BM25 normaliza Unicode, remove acentos ("ação" casa com "acao") e stopwords en/pt. A fusão usa RRF (Cormack et al., 2009) ou combinação ponderada.
 
 ## Microsoft.Extensions.VectorData
 
@@ -249,7 +249,9 @@ Modos de durabilidade:
 
 Na abertura o WAL é replayado. Um registro incompleto no fim do arquivo (crash durante uma escrita) é descartado e aparece em `db.RecoveryReport` como `TornTail`. Dano em qualquer outro lugar nunca é ignorado em silêncio: um frame inválido seguido de frames válidos, uma página de checkpoint com checksum errado ou uma tabela de páginas danificada fazem a abertura lançar `FaroCorruptionException` sem alterar os arquivos. `FaroDb.OpenWithRecovery(path, options, out var report)` recupera os dados válidos, guarda uma cópia `.wal.corrupt` do log danificado e lista cada região ignorada. Checkpoint e WAL têm um número de geração, então um crash entre instalar o checkpoint e zerar o log é reconhecido (`StaleLog`) e o log antigo não é aplicado duas vezes.
 
-As páginas de vetores do checkpoint são lidas via memory map. A reabertura carrega o grafo gravado e completa os links recíprocos e os nós que deleções deixaram inalcançáveis, então resultados aproximados (HNSW) podem diferir um pouco entre a sessão que gravou o arquivo e a que o reabriu. `FaroDb.InMemory()` oferece a mesma API sem arquivos. O formato binário está documentado em [docs/file-format.md](docs/file-format.md).
+As páginas de vetores do checkpoint são lidas via memory map (sem duplicar os vetores do checkpoint na RAM gerenciada). A reabertura carrega o grafo gravado e completa os links recíprocos e os nós que deleções deixaram inalcançáveis, então resultados aproximados (HNSW) podem diferir um pouco entre a sessão que gravou o arquivo e a que o reabriu. `FaroDb.InMemory()` oferece a mesma API sem arquivos. O formato binário está documentado em [docs/file-format.md](docs/file-format.md).
+
+Para operação contínua, `FaroOptions.AutoCheckpointWalBytes` e `AutoCheckpointRecords` disparam checkpoints automaticamente quando o WAL atinge o limite configurado, `db.GetStats()` retorna tamanhos de checkpoint/WAL e contagens de registros vivos e tombstones por coleção, `db.BackupTo(destino)` gera uma cópia consistente online (inclusive a partir de bancos `InMemory()`) e `db.Vacuum(erase)` renumera IDs internos de forma densa para eliminar tombstones e reduzir o tamanho do arquivo em disco.
 
 ### Apagar dados de verdade (LGPD / GDPR)
 

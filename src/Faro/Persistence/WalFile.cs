@@ -74,6 +74,7 @@ internal sealed class WalFile : IDisposable
     private bool _disposed;
     private bool _discardTailOnFirstAppend;
     private int _appendsSinceFlush;
+    private long _recordCount;
 
     /// <summary>Opens the log after <see cref="Scan"/> decided what to keep.</summary>
     /// <param name="path">Path of the WAL file.</param>
@@ -85,9 +86,10 @@ internal sealed class WalFile : IDisposable
     /// The key of an encrypted database: a fresh log gets a version-3 header with a new salt, and
     /// every frame is sealed. <see cref="Scan"/> already checked that a kept log matches it.
     /// </param>
+    /// <param name="replayedRecords">Number of records replayed from this log during open.</param>
     internal WalFile(
         string path, Durability durability, WalReplay replay, ulong generation, bool truncateTornTail,
-        FaroEncryption? encryption = null)
+        FaroEncryption? encryption = null, long replayedRecords = 0)
     {
         _path = path;
         _durability = durability;
@@ -111,9 +113,11 @@ internal sealed class WalFile : IDisposable
             _stream.Seek(0, SeekOrigin.Begin);
             WriteHeader(generation);
             _stream.Flush(flushToDisk: true);
+            _recordCount = 0;
         }
         else
         {
+            _recordCount = replayedRecords;
             if (replay.Encryption is not null)
             {
                 _cipher = replay.Encryption.CreateCipher(
@@ -135,6 +139,30 @@ internal sealed class WalFile : IDisposable
     }
 
     internal string Path => _path;
+
+    /// <summary>Current logical size of the WAL file in bytes.</summary>
+    internal long LengthBytes
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _disposed || _stream is null ? 0 : Math.Max(_stream.Length, _stream.Position);
+            }
+        }
+    }
+
+    /// <summary>Number of records accumulated in this WAL since the last checkpoint or open reset.</summary>
+    internal long RecordCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _recordCount;
+            }
+        }
+    }
 
     /// <summary>Appends one record. The caller builds the payload with a <see cref="ByteWriter"/>.</summary>
     internal void Append(byte type, ByteWriter payload)
@@ -162,6 +190,7 @@ internal sealed class WalFile : IDisposable
                 ? BuildFrame(type, bytes)
                 : BuildSealedFrame(_cipher, _stream!.Position, _generation, type, bytes);
             _stream!.Write(frame);
+            _recordCount++;
             _dirty = true;
             switch (_durability)
             {
@@ -337,6 +366,7 @@ internal sealed class WalFile : IDisposable
             _dirty = false;
             _discardTailOnFirstAppend = false;
             _appendsSinceFlush = 0;
+            _recordCount = 0;
         }
     }
 

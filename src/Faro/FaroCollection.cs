@@ -178,6 +178,19 @@ public sealed class FaroCollection<T>
     /// <summary>Rebuilds the graph without tombstoned nodes.</summary>
     public void Compact() => _index.Compact();
 
+    /// <summary>
+    /// Rebuilds the graph, payload indexes and BM25 index densely over <c>0..liveCount-1</c>,
+    /// dropping all tombstone slots. Returns the <c>oldId -&gt; newId</c> mapping.
+    /// </summary>
+    internal Dictionary<int, int> CompactDense()
+    {
+        Dictionary<int, int> idMap = _index.CompactDense();
+        _payloads.ReindexDense(idMap);
+        return idMap;
+    }
+
+    internal byte[]? GetSerializedPayload(int id) => _payloads.GetSerialized(id);
+
     /// <summary>Deserializes the payload stored for an id.</summary>
     /// <param name="id">The vector id.</param>
     /// <param name="payload">The deserialized payload when found.</param>
@@ -241,6 +254,308 @@ public sealed class FaroCollection<T>
             decision.EffectiveEf,
             candidates);
     }
+
+    /// <summary>Searches by vector using <see cref="FaroSearchOptions"/>, including optional score thresholding.</summary>
+    /// <param name="query">The query vector.</param>
+    /// <param name="k">Maximum number of hits.</param>
+    /// <param name="options">Search options (filter, beam width and optional score threshold).</param>
+    /// <returns>Best-first hits satisfying any configured threshold.</returns>
+    public SearchResult[] Search(ReadOnlySpan<float> query, int k, FaroSearchOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ValidateThreshold(options.ScoreThreshold);
+
+        SearchResult[] hits = Search(query, k, options.Filter, options.EfSearch);
+        return ApplyThreshold(hits, options.ScoreThreshold);
+    }
+
+    /// <summary>
+    /// Searches multiple queries in parallel, sharing a single payload-filter evaluation across
+    /// the batch when a filter is supplied.
+    /// </summary>
+    /// <param name="queries">The query vectors.</param>
+    /// <param name="k">Maximum number of hits per query; must be positive.</param>
+    /// <param name="options">Optional filter, beam width and score threshold applied to every query.</param>
+    /// <returns>An array of best-first hit arrays in the same order as <paramref name="queries"/>.</returns>
+    public SearchResult[][] SearchBatch(
+        IReadOnlyList<float[]> queries,
+        int k,
+        FaroSearchOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(queries);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(k);
+        int ef = options?.EfSearch ?? _defaultEf;
+        if (ef <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "EfSearch must be positive.");
+        }
+
+        float? threshold = options?.ScoreThreshold;
+        ValidateThreshold(threshold);
+
+        Filter? filter = options?.Filter;
+        if (filter is not null && !filter.IsAll)
+        {
+            _payloads.ValidateFields(filter);
+        }
+
+        if (queries.Count == 0)
+        {
+            return [];
+        }
+
+        for (int i = 0; i < queries.Count; i++)
+        {
+            if (queries[i] is null)
+            {
+                throw new ArgumentException($"query at index {i} is null.", nameof(queries));
+            }
+
+            _index.ValidateQuery(queries[i]);
+        }
+
+        if (queries.Count == 1)
+        {
+            return [ApplyThreshold(Search(queries[0], k, filter, ef), threshold)];
+        }
+
+        if (filter is null || filter.IsAll)
+        {
+            int live = _index.LiveCount;
+            LastDecision = new SearchDecision(SearchStrategy.FilteredTraversal, live, live, live == 0 ? 0 : 1, ef);
+            SearchResult[][] raw = _index.SearchBatch(queries, k, ef);
+            if (threshold is not null)
+            {
+                for (int i = 0; i < raw.Length; i++)
+                {
+                    raw[i] = ApplyThreshold(raw[i], threshold);
+                }
+            }
+
+            return raw;
+        }
+
+        HashSet<int> candidates = _payloads.Evaluate(filter);
+        SearchDecision decision = _planner.Plan(candidates.Count, Math.Max(candidates.Count, _index.LiveCount), ef);
+        LastDecision = decision;
+
+        var results = new SearchResult[queries.Count][];
+        if (candidates.Count == 0)
+        {
+            for (int i = 0; i < results.Length; i++)
+            {
+                results[i] = [];
+            }
+
+            return results;
+        }
+
+        if (decision.Strategy == SearchStrategy.ExactCandidates)
+        {
+            Parallel.For(0, queries.Count, i =>
+                results[i] = ApplyThreshold(SearchExactCandidates(queries[i], k, candidates), threshold));
+        }
+        else
+        {
+            Parallel.For(0, queries.Count, i =>
+                results[i] = ApplyThreshold(
+                    _index.SearchFiltered(queries[i], k, candidates.Contains, decision.EffectiveEf, candidates),
+                    threshold));
+        }
+
+        return results;
+    }
+
+    private static void ValidateThreshold(float? threshold)
+    {
+        if (threshold is float value && !float.IsFinite(value))
+        {
+            throw new ArgumentOutOfRangeException(nameof(threshold), value, "ScoreThreshold must be finite.");
+        }
+    }
+
+    private SearchResult[] ApplyThreshold(SearchResult[] hits, float? threshold)
+    {
+        if (threshold is not float cutoff || hits.Length == 0)
+        {
+            return hits;
+        }
+
+        bool lowerIsCloser = Distances.LowerIsCloser(_index.Distance);
+        // Hits are already ordered best-first, so all passing hits form a contiguous prefix.
+        int keep = 0;
+        while (keep < hits.Length &&
+               (lowerIsCloser ? hits[keep].Score <= cutoff : hits[keep].Score >= cutoff))
+        {
+            keep++;
+        }
+
+        return keep == hits.Length ? hits : keep == 0 ? [] : hits.AsSpan(0, keep).ToArray();
+    }
+
+    /// <summary>
+    /// Searches by vector and reranks candidates with Maximal Marginal Relevance (MMR,
+    /// Carbonell &amp; Goldstein 1998) to balance query relevance against diversity among selected
+    /// results. Useful in RAG pipelines to avoid returning near-duplicate chunks.
+    /// </summary>
+    /// <param name="query">The query vector.</param>
+    /// <param name="k">Maximum number of diversified hits to return; must be positive.</param>
+    /// <param name="lambda">
+    /// Relevance-vs-diversity weight in <c>[0, 1]</c>. <c>1.0</c> is pure relevance (same ranking
+    /// as <see cref="Search(ReadOnlySpan{float}, int, Filter?, int?)"/>); <c>0.0</c> maximizes diversity after picking the closest hit.
+    /// Defaults to <c>0.5</c>.
+    /// </param>
+    /// <param name="fetchK">
+    /// Candidate pool size retrieved before MMR selection. Must be at least <paramref name="k"/>
+    /// when supplied; defaults to <c>max(4 * k, 20)</c>.
+    /// </param>
+    /// <param name="filter">Optional payload filter.</param>
+    /// <param name="efSearch">Beam width override, or <see langword="null"/> for the default.</param>
+    /// <returns>
+    /// Up to <paramref name="k"/> hits ordered by MMR selection step, each carrying its original
+    /// query <see cref="SearchResult.Score"/>.
+    /// </returns>
+    public SearchResult[] SearchMmr(
+        ReadOnlySpan<float> query,
+        int k,
+        double lambda = 0.5,
+        int? fetchK = null,
+        Filter? filter = null,
+        int? efSearch = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(k);
+        if (double.IsNaN(lambda) || lambda < 0.0 || lambda > 1.0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(lambda), lambda, "lambda must be in [0, 1].");
+        }
+
+        int poolSize = fetchK ?? (int)Math.Min(int.MaxValue, Math.Max((long)k * 4, 20L));
+        if (poolSize < k)
+        {
+            throw new ArgumentOutOfRangeException(nameof(fetchK), fetchK, "fetchK must be at least k.");
+        }
+
+        SearchResult[] candidates = Search(query, poolSize, filter, efSearch);
+        int limit = Math.Min(k, candidates.Length);
+        if (limit <= 1 || lambda == 1.0)
+        {
+            return limit == candidates.Length ? candidates : candidates.AsSpan(0, limit).ToArray();
+        }
+
+        return SelectMmr(candidates, limit, lambda);
+    }
+
+    private SearchResult[] SelectMmr(SearchResult[] candidates, int limit, double lambda)
+    {
+        int n = candidates.Length;
+        int dimensions = _index.Dimensions;
+        Distance metric = _index.Distance;
+        bool normalizedCosine = _index.NormalizesOnAdd;
+        bool hamming = metric == Distance.Hamming;
+
+        // Materialize candidate vectors once so pairwise similarity stays O(k * fetchK) without
+        // repeated index lookups.
+        var vectors = new float[n][];
+        ulong[][]? packed = hamming ? new ulong[n][] : null;
+        int words = hamming ? BitVectors.WordsFor(dimensions) : 0;
+        var hasVector = new bool[n];
+        for (int i = 0; i < n; i++)
+        {
+            var buf = new float[dimensions];
+            if (_index.TryGetVector(candidates[i].Id, buf))
+            {
+                vectors[i] = buf;
+                hasVector[i] = true;
+                if (hamming)
+                {
+                    var bits = new ulong[words];
+                    BitVectors.PackSignBits(buf, bits);
+                    packed![i] = bits;
+                }
+            }
+            else
+            {
+                vectors[i] = [];
+            }
+        }
+
+        var querySim = new double[n];
+        for (int i = 0; i < n; i++)
+        {
+            querySim[i] = ToSimilarity(metric, dimensions, candidates[i].Score);
+        }
+
+        var selected = new SearchResult[limit];
+        var used = new bool[n];
+        var maxSimToSelected = new double[n];
+        Array.Fill(maxSimToSelected, double.NegativeInfinity);
+
+        // Step 0: always pick the single most relevant candidate (candidates[0] is best-first).
+        selected[0] = candidates[0];
+        used[0] = true;
+        int lastPicked = 0;
+
+        for (int step = 1; step < limit; step++)
+        {
+            int bestIndex = -1;
+            double bestMmr = double.NegativeInfinity;
+
+            for (int i = 0; i < n; i++)
+            {
+                if (used[i])
+                {
+                    continue;
+                }
+
+                if (hasVector[lastPicked] && hasVector[i])
+                {
+                    float pairDistance = hamming
+                        ? BitKernels.Hamming(packed![lastPicked], packed[i])
+                        : PairDistance(metric, normalizedCosine, vectors[lastPicked], vectors[i]);
+                    double pairSim = ToSimilarity(metric, dimensions, pairDistance);
+                    if (pairSim > maxSimToSelected[i])
+                    {
+                        maxSimToSelected[i] = pairSim;
+                    }
+                }
+
+                double redundancy = double.IsNegativeInfinity(maxSimToSelected[i]) ? 0.0 : maxSimToSelected[i];
+                double mmr = (lambda * querySim[i]) - ((1.0 - lambda) * redundancy);
+                if (bestIndex < 0 ||
+                    mmr > bestMmr ||
+                    (mmr == bestMmr && (querySim[i] > querySim[bestIndex] ||
+                        (querySim[i] == querySim[bestIndex] && candidates[i].Id < candidates[bestIndex].Id))))
+                {
+                    bestMmr = mmr;
+                    bestIndex = i;
+                }
+            }
+
+            selected[step] = candidates[bestIndex];
+            used[bestIndex] = true;
+            lastPicked = bestIndex;
+        }
+
+        return selected;
+    }
+
+    private static float PairDistance(Distance metric, bool normalizedCosine, ReadOnlySpan<float> a, ReadOnlySpan<float> b) =>
+        metric switch
+        {
+            Distance.Cosine => normalizedCosine ? 1f - VectorKernels.Dot(a, b) : VectorKernels.Cosine(a, b),
+            Distance.DotProduct => VectorKernels.Dot(a, b),
+            Distance.Euclidean => VectorKernels.EuclideanSquared(a, b),
+            _ => throw new InvalidOperationException($"Unknown distance metric '{metric}'."),
+        };
+
+    private static double ToSimilarity(Distance metric, int dimensions, float score) => metric switch
+    {
+        Distance.Cosine => 1.0 - score,
+        Distance.DotProduct => score,
+        Distance.Euclidean => 1.0 / (1.0 + Math.Sqrt(Math.Max(0.0, score))),
+        Distance.Hamming => 1.0 - (score / Math.Max(1, dimensions)),
+        _ => throw new InvalidOperationException($"Unknown distance metric '{metric}'."),
+    };
 
     /// <summary>Runs a vector and BM25 search and merges the two rankings.</summary>
     /// <param name="query">The query vector.</param>

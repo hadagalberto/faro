@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 
 namespace Faro.Internal;
 
@@ -135,6 +136,7 @@ internal ref struct DistanceHeap
         _count != 0 && IsBetter((priority, id), _items[0]);
 
     /// <summary>Peeks the root without removing it.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryPeekRoot(out float priority, out int id)
     {
         if (_count == 0)
@@ -222,6 +224,7 @@ internal ref struct DistanceHeap
         _items[i] = item;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private readonly bool IsBetter((float Priority, int Id) candidate, (float Priority, int Id) incumbent) => _order switch
     {
         HeapOrder.MinIdAscending => candidate.Priority < incumbent.Priority

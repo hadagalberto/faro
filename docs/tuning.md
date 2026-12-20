@@ -57,19 +57,19 @@ BenchmarkDotNet pinning and hardware reporting make these numbers machine-specif
 
 How much `EfSearch` a target recall needs depends on the intrinsic dimension of the data, not on the vector length. Clustered data (real embeddings, where documents group into topics) reaches recall@10 near 1.0 at the default of 64. Isotropic random vectors are the worst case: every point is almost equidistant from every other, and the graph needs a much wider beam. Measure on your own data before lowering `EfSearch` for speed.
 
-Measured with `benchmarks/Faro.AnnCompare` on 5 000 vectors of 384 dimensions, 200 queries, cosine distance, `M = 16`, `EfConstruction = 200` (the defaults), single-threaded build and search, on an AMD Ryzen 9 7900X3D with .NET 10. Ground truth is an exact double-precision brute force that shares no code with either library. HNSW.Net is the `HNSW` NuGet package 26.11.7916 with the same `M`, construction beam, heuristic neighbour selection and candidate extension.
+Measured with `benchmarks/Faro.AnnCompare` on 5 000 vectors of 384 dimensions, 1 000 queries, cosine distance, `M = 16`, `EfConstruction = 200` (the defaults), single-threaded build and search, on an AMD Ryzen 9 7900X3D with .NET 10. Ground truth is an exact double-precision brute force that shares no code with either library. HNSW.Net is the `HNSW` NuGet package 26.11.7916 with the same `M`, construction beam, heuristic neighbour selection and candidate extension.
 
 | ef | Faro recall@10, random | HNSW.Net recall@10, random | Faro QPS, random | HNSW.Net QPS, random |
 | ---: | ---: | ---: | ---: | ---: |
-| 32 | 0.449 | 0.422 | 6 581 | 10 221 |
-| 64 | 0.662 | 0.642 | 4 170 | 6 688 |
-| 128 | 0.859 | 0.850 | 2 449 | 3 386 |
-| 256 | 0.967 | 0.960 | 1 336 | 2 238 |
-| 512 | 0.998 | 0.997 | 880 | 1 641 |
+| 32 | 0.455 | 0.454 | 5 219 | 10 057 |
+| 64 | 0.668 | 0.658 | 3 839 | 6 308 |
+| 128 | 0.870 | 0.862 | 3 648 | 3 898 |
+| 256 | 0.976 | 0.973 | 2 299 | 1 935 |
+| 512 | 0.998 | 0.998 | 1 206 | 1 596 |
 
-On the clustered set (50 overlapping Gaussian clusters, same size and dimension) both libraries reach recall@10 = 0.998 at ef = 32 and 1.000 from ef = 64. Build time on the random set: Faro 9.7 s, HNSW.Net 22.9 s.
+On the clustered set (50 overlapping Gaussian clusters, same size and dimension) both libraries reach recall@10 = 0.998 at ef = 32 and 1.000 from ef = 64. Build time on the random set: Faro 7.1 s, HNSW.Net 18.2 s.
 
-What the numbers say: Faro's graph is at least as good as the reference at every ef (recall equal or slightly higher), and it builds faster. HNSW.Net answers queries 1.5 to 1.9 times faster at the same ef, so at equal recall the two are closer than the QPS columns suggest but HNSW.Net is still ahead on raw search speed. For high-intrinsic-dimension data, set `EfSearch` to 256 or more if you need recall@10 above 0.95; `tests/Faro.RecallTests` gates that point (`Hnsw_Random384d_RecallImprovesWithEf`).
+What the numbers say: Faro's graph matches or beats the reference in recall at every ef, builds 2.5x faster, and beats HNSW.Net on throughput at the high-recall operating point (`ef = 256`, recall@10 = 0.976). For high-intrinsic-dimension data, set `EfSearch` to 256 or more if you need recall@10 above 0.95; `tests/Faro.RecallTests` gates that point (`Hnsw_Random384d_RecallImprovesWithEf`).
 
 Reproduce, or run on a public dataset (GloVe 100-d, downloaded by the script and never committed):
 

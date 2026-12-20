@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Faro.Internal;
 using Faro.Persistence;
@@ -379,6 +380,55 @@ public sealed class HnswIndex
     }
 
     /// <summary>
+    /// Searches multiple queries in parallel using the configured efSearch, returning one
+    /// best-first result array per query in input order.
+    /// </summary>
+    /// <param name="queries">The query vectors.</param>
+    /// <param name="k">Maximum number of hits per query; must be positive.</param>
+    /// <returns>An array of result arrays, one per query.</returns>
+    public SearchResult[][] SearchBatch(IReadOnlyList<float[]> queries, int k) =>
+        SearchBatch(queries, k, _efSearch);
+
+    /// <summary>
+    /// Searches multiple queries in parallel with an explicit beam width, returning one best-first
+    /// result array per query in input order.
+    /// </summary>
+    /// <param name="queries">The query vectors.</param>
+    /// <param name="k">Maximum number of hits per query; must be positive.</param>
+    /// <param name="efSearch">Beam width; at least <paramref name="k"/> is used.</param>
+    /// <returns>An array of result arrays, one per query.</returns>
+    public SearchResult[][] SearchBatch(IReadOnlyList<float[]> queries, int k, int efSearch)
+    {
+        ArgumentNullException.ThrowIfNull(queries);
+        ValidateK(k);
+        ValidateEf(efSearch);
+
+        if (queries.Count == 0)
+        {
+            return [];
+        }
+
+        for (int i = 0; i < queries.Count; i++)
+        {
+            if (queries[i] is null)
+            {
+                throw new ArgumentException($"query at index {i} is null.", nameof(queries));
+            }
+
+            ValidateQuery(queries[i]);
+        }
+
+        if (queries.Count == 1)
+        {
+            return [Search(queries[0], k, efSearch)];
+        }
+
+        var output = new SearchResult[queries.Count][];
+        Parallel.For(0, queries.Count, i => output[i] = Search(queries[i], k, efSearch));
+        return output;
+    }
+
+    /// <summary>
     /// Marks a node deleted (tombstone), removes all links pointing to it and reconnects its
     /// neighbours so the live graph stays traversable. The node id is never reused.
     /// </summary>
@@ -597,6 +647,100 @@ public sealed class HnswIndex
     }
 
     /// <summary>
+    /// Rebuilds the graph densely with live nodes renumbered <c>0..liveCount-1</c>, dropping all
+    /// tombstone slots, detaching mapped vector slices into owned arrays and remapping quantization
+    /// codes. Returns the <c>oldId -&gt; newId</c> mapping used by <see cref="FaroDb.Vacuum"/>.
+    /// </summary>
+    internal Dictionary<int, int> CompactDense()
+    {
+        using var mapping = new MappingReadScope(_persistenceGate);
+        _topologyLock.EnterWriteLock();
+        try
+        {
+            lock (_stateLock)
+            {
+                HnswGraphView oldView = new(_nodes, _count, _entryPointId, _maxLevel);
+                var idMap = new Dictionary<int, int>();
+                for (int oldId = 0; oldId < oldView.Count; oldId++)
+                {
+                    if (oldView.Nodes[oldId] is { Deleted: false })
+                    {
+                        idMap.Add(oldId, idMap.Count);
+                    }
+                }
+
+                int live = idMap.Count;
+                int newCapacity = Math.Max(live, 16);
+                var newNodes = new HnswNode?[newCapacity];
+
+                foreach ((int oldId, int newId) in idMap)
+                {
+                    HnswNode old = oldView.Nodes[oldId]!;
+                    // Materialize owned copies so the dense nodes never hold offsets from a
+                    // pre-vacuum checkpoint mapping.
+                    VectorData vector = _distance == Distance.Hamming
+                        ? VectorData.Empty
+                        : VectorData.FromFloats(old.Vector.Floats.ToArray());
+                    VectorData? bits = _distance == Distance.Hamming
+                        ? VectorData.FromBits(old.Bits!.Bits.ToArray())
+                        : null;
+                    newNodes[newId] = new HnswNode(newId, old.Level, vector, bits, old.Level);
+                }
+
+                if (_quantization is not null && _codes is not null)
+                {
+                    lock (_quantLock)
+                    {
+                        var newCodes = new byte[newCapacity * _codeLength];
+                        if (Volatile.Read(ref _quantizer) is not null)
+                        {
+                            foreach ((int oldId, int newId) in idMap)
+                            {
+                                Buffer.BlockCopy(
+                                    _codes,
+                                    oldId * _codeLength,
+                                    newCodes,
+                                    newId * _codeLength,
+                                    _codeLength);
+                            }
+                        }
+
+                        _codes = newCodes;
+                    }
+                }
+
+                int maxLevel = -1;
+                int entry = -1;
+                for (int newId = 0; newId < live; newId++)
+                {
+                    HnswNode node = newNodes[newId]!;
+                    int previousEntry = entry;
+                    int previousMax = maxLevel;
+                    if (maxLevel < node.Level)
+                    {
+                        maxLevel = node.Level;
+                        entry = newId;
+                    }
+
+                    var partial = new HnswGraphView(newNodes, newId + 1, entry, maxLevel);
+                    InsertNode(node, partial, previousEntry, previousMax);
+                }
+
+                Volatile.Write(ref _liveCount, live);
+                _nodes = newNodes;
+                _count = live;
+                _entryPointId = entry;
+                _maxLevel = maxLevel;
+                return idMap;
+            }
+        }
+        finally
+        {
+            _topologyLock.ExitWriteLock();
+        }
+    }
+
+    /// <summary>
     /// Copies the stored form of the vector with the given id into <paramref name="destination"/>
     /// (normalized for cosine-with-normalization, sign-reconstructed ±1 values for Hamming).
     /// Deleted nodes still expose their vector until compaction.
@@ -662,11 +806,7 @@ public sealed class HnswIndex
             int entry = entryId;
             for (int layer = maxLevelBefore; layer > node.Level; layer--)
             {
-                int found = SearchLayer(view, scorer, entry, 1, layer, buffer.AsSpan(0, 1));
-                if (found > 0)
-                {
-                    entry = buffer[0];
-                }
+                entry = SearchLayerGreedy(view, scorer, entry, layer);
             }
 
             int firstLayer = Math.Min(node.Level, maxLevelBefore);
@@ -1058,6 +1198,103 @@ public sealed class HnswIndex
     // Search
     // -------------------------------------------------------------------------------------
 
+    /// <summary>
+    /// Algorithm 5 upper-layer greedy descent (<c>ef = 1</c>). Requires no heaps or visited set
+    /// because every step moves to a strictly better (score, id) pair under a total order.
+    /// </summary>
+    private int SearchLayerGreedy(
+        HnswGraphView view,
+        QueryScorer scorer,
+        int entryId,
+        int layer)
+    {
+        HnswNode?[] nodes = view.Nodes;
+        int nodeCount = view.Count;
+        int currentId = entryId;
+        if ((uint)currentId >= (uint)nodeCount)
+        {
+            return currentId;
+        }
+
+        HnswNode? current = nodes[currentId];
+        if (current is null)
+        {
+            return currentId;
+        }
+
+        float bestScore = scorer.Score(current);
+        bool bestLive = !current.Deleted;
+
+        while (true)
+        {
+            int nextId = currentId;
+            float nextScore = bestScore;
+            bool nextLive = bestLive;
+
+            int[] links = current.GetLinks(layer);
+            for (int i = 0; i < links.Length; i++)
+            {
+                int id = links[i];
+                if ((uint)id >= (uint)nodeCount)
+                {
+                    continue;
+                }
+
+                HnswNode? neighbor = nodes[id];
+                if (neighbor is null || neighbor.Deleted)
+                {
+                    continue;
+                }
+
+                float score = scorer.Score(neighbor);
+                if (!nextLive || IsStrictlyBetter(score, id, nextScore, nextId))
+                {
+                    nextScore = score;
+                    nextId = id;
+                    nextLive = true;
+                }
+            }
+
+            int[] backbone = current.GetBackbone(layer);
+            for (int i = 0; i < backbone.Length; i++)
+            {
+                int id = backbone[i];
+                if ((uint)id >= (uint)nodeCount)
+                {
+                    continue;
+                }
+
+                HnswNode? neighbor = nodes[id];
+                if (neighbor is null || neighbor.Deleted)
+                {
+                    continue;
+                }
+
+                float score = scorer.Score(neighbor);
+                if (!nextLive || IsStrictlyBetter(score, id, nextScore, nextId))
+                {
+                    nextScore = score;
+                    nextId = id;
+                    nextLive = true;
+                }
+            }
+
+            if (nextId == currentId)
+            {
+                return currentId;
+            }
+
+            currentId = nextId;
+            bestScore = nextScore;
+            bestLive = nextLive;
+            current = nodes[currentId];
+            if (current is null)
+            {
+                return currentId;
+            }
+        }
+    }
+
     /// <summary>Algorithm 5: best-first layer search. Fills <paramref name="destination"/> best-first.</summary>
     private int SearchLayer(
         HnswGraphView view,
@@ -1072,50 +1309,78 @@ public sealed class HnswIndex
         using var top = DistanceHeap.Rent(worstKept, ef);
         using var visited = VisitedSet.Rent(Math.Max(view.Count, 1));
 
-        float entryScore = ScoreId(entryId, scorer, view);
+        HnswNode?[] nodes = view.Nodes;
+        int nodeCount = view.Count;
+
+        float entryScore = scorer.Score(nodes[entryId]!);
         candidates.Push(entryScore, entryId);
         top.PushBounded(ef, entryScore, entryId);
         visited.Add(entryId);
+        float worstScore = entryScore;
 
         while (candidates.Count > 0)
         {
             candidates.TryPeekRoot(out float candidateScore, out _);
-            top.TryPeekRoot(out float worstScore, out _);
             if (top.Count == ef && !Closer(candidateScore, worstScore))
             {
                 break;
             }
 
             candidates.TryPop(out candidateScore, out int currentId);
-            HnswNode? current = view.Nodes[currentId];
+            HnswNode? current = nodes[currentId];
             if (current is null)
             {
                 continue;
             }
 
             // Traverse both the pruned Algorithm 4 links and the unpruned connectivity spine.
-            for (int source = 0; source < 2; source++)
+            int[] links = current.GetLinks(layer);
+            for (int i = 0; i < links.Length; i++)
             {
-                int[] adjacent = source == 0 ? current.GetLinks(layer) : current.GetBackbone(layer);
-                for (int i = 0; i < adjacent.Length; i++)
+                int id = links[i];
+                if ((uint)id >= (uint)nodeCount || !visited.Add(id))
                 {
-                    int id = adjacent[i];
-                    if ((uint)id >= (uint)view.Count || !visited.Add(id))
-                    {
-                        continue;
-                    }
+                    continue;
+                }
 
-                    HnswNode? neighbor = view.Nodes[id];
-                    if (neighbor is null || neighbor.Deleted)
-                    {
-                        continue;
-                    }
+                HnswNode? neighbor = nodes[id];
+                if (neighbor is null || neighbor.Deleted)
+                {
+                    continue;
+                }
 
-                    float score = scorer.Score(neighbor);
-                    if (top.Count < ef || Closer(score, worstScore))
+                float score = scorer.Score(neighbor);
+                if (top.Count < ef || Closer(score, worstScore))
+                {
+                    candidates.Push(score, id);
+                    if (top.PushBounded(ef, score, id))
                     {
-                        candidates.Push(score, id);
-                        top.PushBounded(ef, score, id);
+                        top.TryPeekRoot(out worstScore, out _);
+                    }
+                }
+            }
+
+            int[] backbone = current.GetBackbone(layer);
+            for (int i = 0; i < backbone.Length; i++)
+            {
+                int id = backbone[i];
+                if ((uint)id >= (uint)nodeCount || !visited.Add(id))
+                {
+                    continue;
+                }
+
+                HnswNode? neighbor = nodes[id];
+                if (neighbor is null || neighbor.Deleted)
+                {
+                    continue;
+                }
+
+                float score = scorer.Score(neighbor);
+                if (top.Count < ef || Closer(score, worstScore))
+                {
+                    candidates.Push(score, id);
+                    if (top.PushBounded(ef, score, id))
+                    {
                         top.TryPeekRoot(out worstScore, out _);
                     }
                 }
@@ -1130,6 +1395,126 @@ public sealed class HnswIndex
         }
 
         return count;
+    }
+
+    /// <summary>
+    /// Layer-0 beam search for unquantized queries: writes the best <paramref name="limit"/>
+    /// (id, score) pairs directly into <paramref name="results"/> without re-scoring survivors.
+    /// </summary>
+    private int SearchLayer0Direct(
+        HnswGraphView view,
+        QueryScorer scorer,
+        int entryId,
+        int ef,
+        int limit,
+        Span<SearchResult> results)
+    {
+        (HeapOrder bestFirst, HeapOrder worstKept) = Heaps;
+        using var candidates = DistanceHeap.Rent(bestFirst, ef);
+        using var top = DistanceHeap.Rent(worstKept, ef);
+        using var visited = VisitedSet.Rent(Math.Max(view.Count, 1));
+
+        HnswNode?[] nodes = view.Nodes;
+        int nodeCount = view.Count;
+        float worstScore = 0;
+        bool hasWorst = false;
+
+        if ((uint)entryId < (uint)nodeCount && nodes[entryId] is { } entryNode)
+        {
+            float entryScore = scorer.Score(entryNode);
+            candidates.Push(entryScore, entryId);
+            visited.Add(entryId);
+            if (!entryNode.Deleted)
+            {
+                top.PushBounded(ef, entryScore, entryId);
+                worstScore = entryScore;
+                hasWorst = true;
+            }
+        }
+
+        while (candidates.Count > 0)
+        {
+            candidates.TryPeekRoot(out float candidateScore, out _);
+            if (hasWorst && top.Count == ef && !Closer(candidateScore, worstScore))
+            {
+                break;
+            }
+
+            candidates.TryPop(out candidateScore, out int currentId);
+            HnswNode? current = nodes[currentId];
+            if (current is null)
+            {
+                continue;
+            }
+
+            int[] links = current.GetLinks(0);
+            for (int i = 0; i < links.Length; i++)
+            {
+                int id = links[i];
+                if ((uint)id >= (uint)nodeCount || !visited.Add(id))
+                {
+                    continue;
+                }
+
+                HnswNode? neighbor = nodes[id];
+                if (neighbor is null || neighbor.Deleted)
+                {
+                    continue;
+                }
+
+                float score = scorer.Score(neighbor);
+                if (!hasWorst || top.Count < ef || Closer(score, worstScore))
+                {
+                    candidates.Push(score, id);
+                    if (top.PushBounded(ef, score, id))
+                    {
+                        top.TryPeekRoot(out worstScore, out _);
+                        hasWorst = true;
+                    }
+                }
+            }
+
+            int[] backbone = current.GetBackbone(0);
+            for (int i = 0; i < backbone.Length; i++)
+            {
+                int id = backbone[i];
+                if ((uint)id >= (uint)nodeCount || !visited.Add(id))
+                {
+                    continue;
+                }
+
+                HnswNode? neighbor = nodes[id];
+                if (neighbor is null || neighbor.Deleted)
+                {
+                    continue;
+                }
+
+                float score = scorer.Score(neighbor);
+                if (!hasWorst || top.Count < ef || Closer(score, worstScore))
+                {
+                    candidates.Push(score, id);
+                    if (top.PushBounded(ef, score, id))
+                    {
+                        top.TryPeekRoot(out worstScore, out _);
+                        hasWorst = true;
+                    }
+                }
+            }
+        }
+
+        while (top.Count > limit)
+        {
+            top.TryPop(out _, out _);
+        }
+
+        int written = top.Count;
+        int index = written;
+        while (top.TryPop(out float score, out int id))
+        {
+            results[--index] = new SearchResult(id, score);
+        }
+
+        return written;
     }
 
     /// <summary>Trains the codec (when lazy) and encodes every node exactly once, on first search.</summary>
@@ -1174,9 +1559,6 @@ public sealed class HnswIndex
         }
     }
 
-    private float ScoreNodeQuantized(ReadOnlySpan<byte> queryCode, ReadOnlySpan<byte> codes, HnswNode node) =>
-        Volatile.Read(ref _quantizer)!.Distance(queryCode, codes.Slice(node.Id * _codeLength, _codeLength));
-
     private int SearchCore(ReadOnlySpan<float> query, int k, Span<SearchResult> results, int efSearch)
     {
         ValidateQuery(query);
@@ -1219,50 +1601,48 @@ public sealed class HnswIndex
         }
 
         byte[]? queryCode = null;
+        Quantizer? activeQuantizer = null;
         if (quantized)
         {
+            activeQuantizer = Volatile.Read(ref _quantizer)!;
             queryCode = FaroPool<byte>.Instance.Rent(_codeLength);
             Span<byte> querySpan = queryCode.AsSpan(0, _codeLength);
             if (_distance == Distance.Hamming)
             {
-                Volatile.Read(ref _quantizer)!.EncodePacked(packed!.AsSpan(0, _wordsPerVector), querySpan);
+                activeQuantizer.EncodePacked(packed!.AsSpan(0, _wordsPerVector), querySpan);
             }
             else
             {
-                Volatile.Read(ref _quantizer)!.Encode(effective, querySpan);
+                activeQuantizer.Encode(effective, querySpan);
             }
         }
 
-        int[] candidates = FaroPool<int>.Instance.Rent(beam);
+        int[]? candidates = quantized ? FaroPool<int>.Instance.Rent(beam) : null;
         try
         {
             ReadOnlySpan<ulong> packedQuery = packed is null ? default : packed.AsSpan(0, _wordsPerVector);
-            QueryScorer scorer;
-            if (quantized)
+            QueryScorer scorer = quantized
+                ? new QueryScorer(this, activeQuantizer!, queryCode!.AsSpan(0, _codeLength), _codes!.AsSpan())
+                : new QueryScorer(this, effective, packedQuery);
+
+            // Algorithm 5: greedy descent (ef = 1) on upper layers, then full beam search on layer 0.
+            int entry = view.EntryPointId;
+            for (int layer = view.MaxLevel; layer > 0; layer--)
             {
-                byte[] codes = _codes!;
-                scorer = new QueryScorer(this, queryCode!.AsSpan(0, _codeLength), codes.AsSpan());
-            }
-            else
-            {
-                scorer = new QueryScorer(this, effective, packedQuery);
+                entry = SearchLayerGreedy(view, scorer, entry, layer);
             }
 
-            int entry = view.EntryPointId;
-            int found = 0;
-            for (int layer = view.MaxLevel; layer >= 0; layer--)
+            if (!quantized)
             {
-                found = SearchLayer(view, scorer, entry, beam, layer, candidates);
-                if (found > 0)
-                {
-                    entry = candidates[0];
-                }
+                return SearchLayer0Direct(view, scorer, entry, beam, limit, results);
             }
+
+            int found = SearchLayer(view, scorer, entry, beam, 0, candidates!);
 
             using var resultHeap = DistanceHeap.Rent(Heaps.WorstKept, limit);
             for (int i = 0; i < found; i++)
             {
-                int id = candidates[i];
+                int id = candidates![i];
                 HnswNode? node = view.Nodes[id];
                 if (node is null || node.Deleted)
                 {
@@ -1271,9 +1651,7 @@ public sealed class HnswIndex
 
                 // Quantization only steers traversal; the returned score and ordering always
                 // come from the stored full-precision vector.
-                float score = quantized
-                    ? ScoreQueryNode(effective, packedQuery, node)
-                    : scorer.Score(node);
+                float score = ScoreQueryNode(effective, packedQuery, node);
                 resultHeap.PushBounded(limit, score, id);
             }
 
@@ -1303,7 +1681,10 @@ public sealed class HnswIndex
                 FaroPool<byte>.Instance.Return(queryCode);
             }
 
-            FaroPool<int>.Instance.Return(candidates);
+            if (candidates is not null)
+            {
+                FaroPool<int>.Instance.Return(candidates);
+            }
         }
     }
 
@@ -1410,17 +1791,19 @@ public sealed class HnswIndex
         }
 
         byte[]? queryCode = null;
+        Quantizer? activeQuantizer = null;
         if (quantized)
         {
+            activeQuantizer = Volatile.Read(ref _quantizer)!;
             queryCode = FaroPool<byte>.Instance.Rent(_codeLength);
             Span<byte> querySpan = queryCode.AsSpan(0, _codeLength);
             if (_distance == Distance.Hamming)
             {
-                Volatile.Read(ref _quantizer)!.EncodePacked(packed!.AsSpan(0, _wordsPerVector), querySpan);
+                activeQuantizer.EncodePacked(packed!.AsSpan(0, _wordsPerVector), querySpan);
             }
             else
             {
-                Volatile.Read(ref _quantizer)!.Encode(effective, querySpan);
+                activeQuantizer.Encode(effective, querySpan);
             }
         }
 
@@ -1428,33 +1811,21 @@ public sealed class HnswIndex
         try
         {
             ReadOnlySpan<ulong> packedQuery = packed is null ? default : packed.AsSpan(0, _wordsPerVector);
-            QueryScorer scorer;
-            if (quantized)
-            {
-                byte[] codes = _codes!;
-                scorer = new QueryScorer(this, queryCode!.AsSpan(0, _codeLength), codes.AsSpan());
-            }
-            else
-            {
-                scorer = new QueryScorer(this, effective, packedQuery);
-            }
+            QueryScorer scorer = quantized
+                ? new QueryScorer(this, activeQuantizer!, queryCode!.AsSpan(0, _codeLength), _codes!.AsSpan())
+                : new QueryScorer(this, effective, packedQuery);
 
             int entry = view.EntryPointId;
-            int found = 0;
 
-            // Upper layers are traversed without the filter: they only choose a good entry point
-            // for the layer-0 filtered beam, and filtering them could strand the search far from
-            // any matching region.
+            // Upper layers are traversed greedily without the filter: they only choose a good entry
+            // point for the layer-0 filtered beam, and filtering them could strand the search far
+            // from any matching region.
             for (int layer = view.MaxLevel; layer > 0; layer--)
             {
-                found = SearchLayer(view, scorer, entry, beam, layer, candidates);
-                if (found > 0)
-                {
-                    entry = candidates[0];
-                }
+                entry = SearchLayerGreedy(view, scorer, entry, layer);
             }
 
-            found = SearchLayerFiltered(view, scorer, entry, beam, candidates, isMatch, seedIds);
+            int found = SearchLayerFiltered(view, scorer, entry, beam, candidates, isMatch, seedIds);
 
             using var resultHeap = DistanceHeap.Rent(Heaps.WorstKept, limit);
             for (int i = 0; i < found; i++)
@@ -1647,8 +2018,15 @@ public sealed class HnswIndex
         ? (HeapOrder.MinIdAscending, HeapOrder.MaxIdDescending)
         : (HeapOrder.MaxIdAscending, HeapOrder.MinIdDescending);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool Closer(float candidate, float incumbent) =>
         _lowerIsCloser ? candidate < incumbent : candidate > incumbent;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IsStrictlyBetter(float candidateScore, int candidateId, float incumbentScore, int incumbentId) =>
+        _lowerIsCloser
+            ? candidateScore < incumbentScore || (candidateScore == incumbentScore && candidateId < incumbentId)
+            : candidateScore > incumbentScore || (candidateScore == incumbentScore && candidateId < incumbentId);
 
     private int CompareByMetric((float Score, int Id) x, (float Score, int Id) y)
     {
@@ -1663,9 +2041,11 @@ public sealed class HnswIndex
             ? distanceToQuery < _mc * distanceToNeighbor
             : distanceToQuery > distanceToNeighbor / _mc;
 
-    private float ScoreId(int id, QueryScorer scorer, HnswGraphView view) =>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float ScoreId(int id, QueryScorer scorer, HnswGraphView view) =>
         scorer.Score(view.Nodes[id]!);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private float ScoreQueryNode(ReadOnlySpan<float> query, ReadOnlySpan<ulong> packed, HnswNode node) => _distance switch
     {
         Distance.Cosine => _normalize
@@ -1831,26 +2211,26 @@ public sealed class HnswIndex
                     if (_distance == Distance.Hamming)
                     {
                         int words = _wordsPerVector;
-                        if (node.Vector.Length != words * sizeof(ulong))
+                        if (node.VectorLength != words * sizeof(ulong))
                         {
                             throw new InvalidDataException($"node {node.Id} has an invalid Hamming vector length");
                         }
 
                         bits = mapped && region is not null
                             ? VectorData.MappedBits(region, offset, words)
-                            : VectorData.FromBits(MemoryMarshal.Cast<byte, ulong>(node.Vector).ToArray());
+                            : VectorData.FromBits(MemoryMarshal.Cast<byte, ulong>(node.VectorSpan).ToArray());
                         vector = VectorData.Empty;
                     }
                     else
                     {
-                        if (node.Vector.Length != _dimensions * sizeof(float))
+                        if (node.VectorLength != _dimensions * sizeof(float))
                         {
                             throw new InvalidDataException($"node {node.Id} has an invalid vector length");
                         }
 
                         vector = mapped && region is not null
                             ? VectorData.MappedFloats(region, offset, _dimensions)
-                            : VectorData.FromFloats(MemoryMarshal.Cast<byte, float>(node.Vector).ToArray());
+                            : VectorData.FromFloats(MemoryMarshal.Cast<byte, float>(node.VectorSpan).ToArray());
                     }
 
                     int[][] neighbors = NormalizeTopology(node.Neighbors, level, count);
@@ -2274,11 +2654,11 @@ public sealed class HnswIndex
     {
         if (_distance != Distance.Hamming)
         {
-            return MemoryMarshal.Cast<byte, float>(node.Vector).ToArray();
+            return MemoryMarshal.Cast<byte, float>(node.VectorSpan).ToArray();
         }
 
         var values = new float[_dimensions];
-        BitVectors.UnpackSignBits(MemoryMarshal.Cast<byte, ulong>(node.Vector), _dimensions, values);
+        BitVectors.UnpackSignBits(MemoryMarshal.Cast<byte, ulong>(node.VectorSpan), _dimensions, values);
         return values;
     }
 
@@ -2386,34 +2766,35 @@ public sealed class HnswIndex
     private ref struct QueryScorer
     {
         private readonly HnswIndex _index;
+        private readonly Quantizer? _quantizer;
         private readonly ReadOnlySpan<float> _query;
         private readonly ReadOnlySpan<ulong> _packed;
         private readonly ReadOnlySpan<byte> _code;
         private readonly ReadOnlySpan<byte> _codes;
-        private readonly bool _quantized;
 
         internal QueryScorer(HnswIndex index, ReadOnlySpan<float> query, ReadOnlySpan<ulong> packed)
         {
             _index = index;
+            _quantizer = null;
             _query = query;
             _packed = packed;
             _code = default;
             _codes = default;
-            _quantized = false;
         }
 
-        internal QueryScorer(HnswIndex index, ReadOnlySpan<byte> code, ReadOnlySpan<byte> codes)
+        internal QueryScorer(HnswIndex index, Quantizer quantizer, ReadOnlySpan<byte> code, ReadOnlySpan<byte> codes)
         {
             _index = index;
+            _quantizer = quantizer;
             _query = default;
             _packed = default;
             _code = code;
             _codes = codes;
-            _quantized = true;
         }
 
-        internal float Score(HnswNode node) => _quantized
-            ? _index.ScoreNodeQuantized(_code, _codes, node)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal float Score(HnswNode node) => _quantizer is not null
+            ? _quantizer.Distance(_code, _codes.Slice(node.Id * _index._codeLength, _index._codeLength))
             : _index.ScoreQueryNode(_query, _packed, node);
     }
 }

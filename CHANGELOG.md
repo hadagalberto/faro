@@ -2,7 +2,7 @@
 
 All notable changes to Faro are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow Semantic Versioning.
 
-## [Unreleased]
+## [0.9.0] — 2026-12-19
 
 ### Added
 

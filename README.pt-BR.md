@@ -5,7 +5,7 @@
 
 **Faro** é um banco de dados vetorial embutido e sem servidor para .NET — "SQLite para embeddings". Um pacote NuGet, um arquivo em disco, kernels de distância SIMD, índices exato e aproximado (HNSW), quantização, filtros, busca híbrida e persistência crash-safe. Licença MIT, alvos `net8.0` e `net10.0`, compatível com Native AOT e trimming. Autor: Hadagalberto Junior.
 
-> **Status — 0.8.3** (no NuGet como [`Faro`](https://www.nuget.org/packages/Faro) e [`FaroDb.VectorData`](https://www.nuget.org/packages/FaroDb.VectorData), cujo namespace é `Faro.VectorData`): inclui o conector `Microsoft.Extensions.VectorData`, o exemplo RAG offline com embedder determinístico local, índices Flat/HNSW, quantização com rescore, payloads tipados, filtros, BM25 híbrido, banco em arquivo único com WAL CRC32C, recuperação de write truncado, checkpoints atômicos, memória mapeada, modo in-memory, chaves genéricas, benchmark medido e documentação completa. A 0.8.0 adiciona lock exclusivo do arquivo do banco, formato de arquivo versão 2 (tabela de páginas com checksum, gerações de checkpoint), exclusões HNSW mais seguras e relatório de corrupção; veja o [CHANGELOG.md](CHANGELOG.md). Veja [docs/architecture.md](docs/architecture.md) e [docs/tuning.md](docs/tuning.md).
+> **Status — 0.9.0** (no NuGet como [`Faro`](https://www.nuget.org/packages/Faro) e [`FaroDb.VectorData`](https://www.nuget.org/packages/FaroDb.VectorData), cujo namespace é `Faro.VectorData`): inclui o conector `Microsoft.Extensions.VectorData`, exemplo RAG offline com embedder determinístico local, índices Flat/HNSW, quantização com rescore, payloads tipados, filtros, BM25 híbrido, diversificação MMR, busca em lote e banco em arquivo único com WAL CRC32C, recuperação de write truncado, checkpoints atômicos, memória mapeada zero-copy, criptografia at-rest, apagamento seguro, `Vacuum`, `BackupTo`, `GetStats`, auto-checkpoint, modo in-memory e chaves genéricas; veja o [CHANGELOG.md](CHANGELOG.md). Veja [docs/architecture.md](docs/architecture.md) e [docs/tuning.md](docs/tuning.md).
 
 ## Instalação
 
@@ -28,8 +28,8 @@ Depois adicione-os ao seu projeto a partir dessa pasta:
 ```bash
 dotnet new nugetconfig   # na pasta do seu projeto, se ainda não houver nuget.config
 dotnet nuget add source /caminho/para/faro/artifacts --name faro-local --configfile nuget.config
-dotnet add package Faro --version 0.8.3
-dotnet add package FaroDb.VectorData --version 0.8.3
+dotnet add package Faro --version 0.9.0
+dotnet add package FaroDb.VectorData --version 0.9.0
 ```
 
 ou referencie o projeto diretamente com `dotnet add reference /caminho/para/faro/src/Faro/Faro.csproj`.

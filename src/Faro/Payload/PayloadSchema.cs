@@ -59,7 +59,7 @@ public sealed class PayloadSchema<T>
 
     /// <summary>Declares a keyword (exact string equality) field.</summary>
     /// <param name="name">The field name used in filters.</param>
-    /// <param name="selector">Extracts the field value from a payload.</param>
+    /// <param name="selector">Extracts the field value from a payload; <see langword="null"/> is stored as a null value (see <c>Filter.IsNull</c>).</param>
     /// <returns>This schema, for chaining.</returns>
     public PayloadSchema<T> Keyword(string name, Func<T, string?> selector) =>
         Add(name, FieldKind.Keyword, payload => FieldValue.String(selector(payload)));
@@ -85,6 +85,16 @@ public sealed class PayloadSchema<T>
     public PayloadSchema<T> Numeric(string name, Func<T, long> selector) =>
         Add(name, FieldKind.Numeric, payload => FieldValue.NumberValue(selector(payload)));
 
+    /// <summary>Declares a numeric field whose value may be null.</summary>
+    /// <param name="name">The field name used in filters.</param>
+    /// <param name="selector">Extracts the field value from a payload; <see langword="null"/> is stored as a null value.</param>
+    /// <returns>This schema, for chaining.</returns>
+    /// <remarks>A null value is matched by <c>Filter.IsNull</c> only, never by equality or a range.</remarks>
+    public PayloadSchema<T> Numeric(string name, Func<T, double?> selector) =>
+        Add(name, FieldKind.Numeric, payload => selector(payload) is { } value
+            ? FieldValue.NumberValue(value)
+            : FieldValue.Null(FieldKind.Numeric));
+
     /// <summary>Declares a boolean field.</summary>
     /// <param name="name">The field name used in filters.</param>
     /// <param name="selector">Extracts the field value from a payload.</param>
@@ -92,9 +102,19 @@ public sealed class PayloadSchema<T>
     public PayloadSchema<T> Bool(string name, Func<T, bool> selector) =>
         Add(name, FieldKind.Bool, payload => FieldValue.Boolean(selector(payload)));
 
+    /// <summary>Declares a boolean field whose value may be null.</summary>
+    /// <param name="name">The field name used in filters.</param>
+    /// <param name="selector">Extracts the field value from a payload; <see langword="null"/> is stored as a null value.</param>
+    /// <returns>This schema, for chaining.</returns>
+    /// <remarks>A null value is matched by <c>Filter.IsNull</c> only, never by <c>Filter.Eq</c>.</remarks>
+    public PayloadSchema<T> Bool(string name, Func<T, bool?> selector) =>
+        Add(name, FieldKind.Bool, payload => selector(payload) is { } value
+            ? FieldValue.Boolean(value)
+            : FieldValue.Null(FieldKind.Bool));
+
     /// <summary>Declares a tags field (any-of membership).</summary>
     /// <param name="name">The field name used in filters.</param>
-    /// <param name="selector">Extracts the tags from a payload.</param>
+    /// <param name="selector">Extracts the tags from a payload; <see langword="null"/> is stored as a null value (see <c>Filter.IsNull</c>).</param>
     /// <returns>This schema, for chaining.</returns>
     public PayloadSchema<T> Tags(string name, Func<T, IEnumerable<string>?> selector) =>
         Add(name, FieldKind.Tag, payload => FieldValue.Tags(selector(payload)));

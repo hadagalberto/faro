@@ -2,6 +2,19 @@
 
 All notable changes to Faro are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- `Filter.IsNull(field)` matches records whose keyword, numeric, bool or tag field holds no value. `FieldValue.Null(kind)` and `FieldValue.IsNull` represent that value (`FieldValue.String(null)` and `FieldValue.Tags(null)` are null too), and `PayloadSchema<T>.Numeric` and `Bool` take `double?` and `bool?` selectors. A null value is kept out of every posting list and matches no other leaf filter, so `!Filter.Eq(...)` includes it.
+- `Faro.VectorData` dependency injection: `AddFaroVectorStore`, `AddKeyedFaroVectorStore`, `AddFaroCollection<TKey,TRecord>` and `AddKeyedFaroCollection<TKey,TRecord>`, over a `.faro` path (opened once per path as a singleton the service provider disposes, shared by every registration on that path) or a `FaroDb` factory, with a `ServiceLifetime` and an `IEmbeddingGenerator` resolved from the container when the options set none. The package now depends on `Microsoft.Extensions.DependencyInjection.Abstractions`. The conformance suite's `DependencyInjectionTests` run.
+- `Faro.VectorData` translates comparisons with `null` (`r.Owner == null`, `!= null`, a captured null, a null in a `Contains` list) to `Filter.IsNull`. The conformance suite's null-equality filter tests and null filtering in `DataTypeTests` run.
+
+### Fixed
+
+- `Faro.VectorData` indexed a null `int?`/`double?`/date as `0`, a null `bool?` as `false` and a null string as `""`, so `r.Rank == 0` or `r.Pinned == false` also returned records where the value was null. Nulls now have their own marker; the index is rebuilt from the stored records when a database opens, so existing files need no migration.
+- The empty string is now indexed as a keyword value: `Filter.Eq(field, "")` found nothing through the payload index while the per-record check during HNSW traversal matched it.
+
 ## [0.9.0] — 2026-12-19
 
 ### Added

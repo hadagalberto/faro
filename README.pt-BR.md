@@ -196,7 +196,7 @@ public sealed class Article
 internal sealed partial class ArticleContext : JsonSerializerContext { }
 ```
 
-O tradutor LINQ cobre `&&`, `||`, `!`, igualdade, faixas numéricas e de data/hora, bool e `Contains` em campos de tag/keyword; expressões não suportadas lançam `NotSupportedException`. Propriedades de dados também podem ser `Guid`, `DateTime`, `DateTimeOffset`, `DateOnly` ou `TimeOnly`. O contexto de serialização é opcional: sem ele, os registros são gravados como JSON gerado a partir do modelo. O conector roda a suíte de conformidade VectorData da Microsoft e aceita uma propriedade de vetor por registro. Para aplicações trimmed, use `GetDynamicCollection` com definição explícita.
+O tradutor LINQ cobre `&&`, `||`, `!`, igualdade (inclusive comparação com `null`), faixas numéricas e de data/hora, bool e `Contains` em campos de tag/keyword; expressões não suportadas lançam `NotSupportedException`. Propriedades de dados também podem ser `Guid`, `DateTime`, `DateTimeOffset`, `DateOnly` ou `TimeOnly`. O contexto de serialização é opcional: sem ele, os registros são gravados como JSON gerado a partir do modelo. O conector roda a suíte de conformidade VectorData da Microsoft e aceita uma propriedade de vetor por registro. `services.AddFaroVectorStore("knowledge.faro")` e `services.AddFaroCollection<TKey, TRecord>(nome, "knowledge.faro")` (e as variantes com chave) registram o store e as coleções para injeção de dependência; veja o [readme do pacote](src/Faro.VectorData/README.md#dependency-injection). Para aplicações trimmed, use `GetDynamicCollection` com definição explícita.
 
 ## Banco de dados, persistência e durabilidade
 

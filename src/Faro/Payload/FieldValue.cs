@@ -17,19 +17,22 @@ public readonly struct FieldValue
 
     private readonly string? _string;
     private readonly ReadOnlyCollection<string>? _tags;
+    private readonly bool _null;
 
     private FieldValue(
         FieldKind kind,
         string? text,
         ReadOnlyCollection<string>? tags,
         double number,
-        bool boolean)
+        bool boolean,
+        bool isNull = false)
     {
         Kind = kind;
         _string = text;
         _tags = tags;
         Number = number;
         Bool = boolean;
+        _null = isNull;
     }
 
     /// <summary>Shape of this value.</summary>
@@ -42,10 +45,28 @@ public readonly struct FieldValue
     public bool Bool { get; }
 
     /// <summary>Gets <see langword="true"/> when no value has been assigned (the default struct).</summary>
-    public bool IsMissing => Kind == default && _string is null && _tags is null && Number == 0 && !Bool;
+    public bool IsMissing => Kind == default && _string is null && _tags is null && Number == 0 && !Bool && !_null;
+
+    /// <summary>
+    /// Gets <see langword="true"/> when the field holds no value: created by <see cref="Null"/>, by
+    /// <see cref="String"/> with <see langword="null"/>, or by <see cref="Tags"/> with
+    /// <see langword="null"/>. A null value is found by <c>Filter.IsNull</c> and by no other leaf
+    /// filter, so a negated filter (<c>!Filter.Eq(...)</c>) includes it.
+    /// </summary>
+    public bool IsNull => _null ||
+                          (Kind is FieldKind.Keyword or FieldKind.Text && _string is null) ||
+                          (Kind == FieldKind.Tag && _tags is null);
+
+    /// <summary>Creates a null value of the given kind.</summary>
+    /// <param name="kind">The declared kind of the field.</param>
+    /// <returns>A value for which <see cref="IsNull"/> is <see langword="true"/>.</returns>
+    public static FieldValue Null(FieldKind kind) =>
+        Enum.IsDefined(kind)
+            ? new FieldValue(kind, null, null, 0, false, isNull: true)
+            : throw new ArgumentOutOfRangeException(nameof(kind), kind, "unknown field kind");
 
     /// <summary>Creates a keyword or text value.</summary>
-    /// <param name="value">The string, or <see langword="null"/> for a missing value.</param>
+    /// <param name="value">The string, or <see langword="null"/> for a null value (see <see cref="IsNull"/>).</param>
     public static FieldValue String(string? value) =>
         new(FieldKind.Keyword, value, null, 0, false);
 
@@ -60,7 +81,7 @@ public readonly struct FieldValue
         new(FieldKind.Bool, null, null, 0, value);
 
     /// <summary>Creates a tags value. The sequence is copied into a read-only snapshot.</summary>
-    /// <param name="values">The tags, or <see langword="null"/> for no tags.</param>
+    /// <param name="values">The tags, or <see langword="null"/> for a null value (no tags, and <see cref="IsNull"/>).</param>
     public static FieldValue Tags(IEnumerable<string?>? values)
     {
         if (values is null)

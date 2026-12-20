@@ -95,6 +95,9 @@ internal sealed class PayloadStore<T>
                         case TermIndex term:
                             term.Add(id, value);
                             break;
+                        case not null when value.IsNull:
+                            index.AddNull(id);
+                            break;
                         case NumericIndex numeric:
                             numeric.Add(id, value.AsNumber());
                             break;
@@ -178,6 +181,9 @@ internal sealed class PayloadStore<T>
                         {
                             case TermIndex term:
                                 term.Add(newId, value);
+                                break;
+                            case not null when value.IsNull:
+                                index.AddNull(newId);
                                 break;
                             case NumericIndex numeric:
                                 numeric.Add(newId, value.AsNumber());
@@ -284,6 +290,9 @@ internal sealed class PayloadStore<T>
                 {
                     case TermIndex term:
                         term.Remove(id, value);
+                        break;
+                    case not null when value.IsNull:
+                        index.RemoveNull(id);
                         break;
                     case NumericIndex numeric:
                         numeric.Remove(id, value.AsNumber());

@@ -31,17 +31,23 @@ internal static class FaroSchemaFactory
             FieldKind kind = FaroVectorDataMapping.FieldKindFor(property.Type);
             switch (kind)
             {
+                // A null property value is indexed as null (FieldValue.IsNull), so r => r.Prop == null
+                // can be answered and null never equals a default such as 0, false or "".
                 case FieldKind.Keyword:
-                    schema.Keyword(name, record => FaroVectorDataMapping.ToKeyword(record.Get(name)));
+                    schema.Keyword(name, record => record.Get(name) is { } value
+                        ? FaroVectorDataMapping.ToKeyword(value)
+                        : null);
                     break;
                 case FieldKind.Numeric:
-                    schema.Numeric(name, record => FaroVectorDataMapping.ToNumber(record.Get(name)));
+                    schema.Numeric(name, record => record.Get(name) is { } value
+                        ? FaroVectorDataMapping.ToNumber(value)
+                        : (double?)null);
                     break;
                 case FieldKind.Bool:
-                    schema.Bool(name, record => record.Get(name) is true);
+                    schema.Bool(name, record => record.Get(name) is bool value ? value : (bool?)null);
                     break;
                 case FieldKind.Tag:
-                    schema.Tags(name, record => record.Get(name) as IEnumerable<string> ?? []);
+                    schema.Tags(name, record => record.Get(name) as IEnumerable<string>);
                     break;
                 default:
                     throw FaroVectorDataMapping.Unsupported(collectionName, $"field kind '{kind}'");

@@ -17,7 +17,7 @@ public sealed partial class FilterOperatorsTests
         var schema = new PayloadSchema<Doc>()
             .Keyword("tenant", d => d.Tenant)
             .Tags("tags", d => d.Tags)
-            .Numeric("score", d => d.Score ?? double.NaN)
+            .Numeric("score", d => d.Score)
             .Bool("active", d => d.Active);
 
         return new FaroCollection<Doc>(
@@ -34,6 +34,7 @@ public sealed partial class FilterOperatorsTests
         int b = docs.Add([0.99f, 0.1f, 0, 0], new Doc("acme-eu", ["ml-eval", "dev"], 20, true));
         int c = docs.Add([0.98f, 0.2f, 0, 0], new Doc("globex", ["infra"], 30, false));
         int d = docs.Add([0.97f, 0.3f, 0, 0], new Doc("", [], 40, false));
+        int e = docs.Add([0.96f, 0.4f, 0, 0], new Doc(null, null, 50, false));
 
         // Force exact-candidates path and filtered-traversal path to verify index & Matches agree.
         foreach (double threshold in new[] { 1.0, 0.0001 })
@@ -48,16 +49,16 @@ public sealed partial class FilterOperatorsTests
                 .Select(h => h.Id).OrderBy(id => id).ToArray();
             Assert.Equal([a, b], ml);
 
-            // Empty prefix on keyword matches every non-empty keyword (not d).
-            int[] nonEmptyTenant = docs.Search([1, 0, 0, 0], 10, Filter.Prefix("tenant", ""))
+            // Empty prefix on keyword matches every non-null keyword (including "", excluding null).
+            int[] nonNullTenant = docs.Search([1, 0, 0, 0], 10, Filter.Prefix("tenant", ""))
                 .Select(h => h.Id).OrderBy(id => id).ToArray();
-            Assert.Equal([a, b, c], nonEmptyTenant);
+            Assert.Equal([a, b, c, d], nonNullTenant);
 
             // Prefix is ordinal (case-sensitive).
             Assert.Empty(docs.Search([1, 0, 0, 0], 10, Filter.Prefix("tenant", "ACME-")));
         }
 
-        Assert.True(d >= 0);
+        Assert.True(e >= 0);
     }
 
     [Fact]
@@ -91,37 +92,73 @@ public sealed partial class FilterOperatorsTests
     }
 
     [Fact]
-    public void Exists_DistinguishesPresentFromEmptyOrNaN_AndSupportsNegation()
+    public void Exists_DistinguishesPresentFromNullOrEmpty_AndSupportsNegation()
     {
         FaroCollection<Doc> docs = CreateCollection();
         int full = docs.Add([1, 0, 0, 0], new Doc("acme", ["ai"], 42.0, true));
-        int emptyKeyword = docs.Add([0.99f, 0.1f, 0, 0], new Doc("", ["ai"], null, false));
-        int nullTags = docs.Add([0.98f, 0.2f, 0, 0], new Doc("globex", null, 7.5, false));
+        int nullFields = docs.Add([0.99f, 0.1f, 0, 0], new Doc(null, ["ai"], null, false));
+        int emptyKeyword = docs.Add([0.98f, 0.2f, 0, 0], new Doc("", null, 7.5, false));
 
         foreach (double threshold in new[] { 1.0, 0.0001 })
         {
             docs.Planner = new SearchPlanner(threshold, 512);
 
             Assert.Equal(
-                [full, nullTags],
+                [full, emptyKeyword],
                 docs.Search([1, 0, 0, 0], 10, Filter.Exists("tenant")).Select(h => h.Id).OrderBy(id => id).ToArray());
 
             Assert.Equal(
-                [emptyKeyword],
+                [nullFields],
                 docs.Search([1, 0, 0, 0], 10, !Filter.Exists("tenant")).Select(h => h.Id).OrderBy(id => id).ToArray());
 
             Assert.Equal(
-                [full, emptyKeyword],
+                [nullFields],
+                docs.Search([1, 0, 0, 0], 10, Filter.IsNull("tenant")).Select(h => h.Id).OrderBy(id => id).ToArray());
+
+            Assert.Equal(
+                [full, nullFields],
                 docs.Search([1, 0, 0, 0], 10, Filter.Exists("tags")).Select(h => h.Id).OrderBy(id => id).ToArray());
 
             Assert.Equal(
-                [full, nullTags],
+                [full, emptyKeyword],
                 docs.Search([1, 0, 0, 0], 10, Filter.Exists("score")).Select(h => h.Id).OrderBy(id => id).ToArray());
 
             Assert.Equal(
-                [full, emptyKeyword, nullTags],
+                [nullFields],
+                docs.Search([1, 0, 0, 0], 10, Filter.IsNull("score")).Select(h => h.Id).OrderBy(id => id).ToArray());
+
+            Assert.Equal(
+                [full, nullFields, emptyKeyword],
                 docs.Search([1, 0, 0, 0], 10, Filter.Exists("active")).Select(h => h.Id).OrderBy(id => id).ToArray());
         }
+    }
+
+    [Fact]
+    public void Vacuum_PreservesNullPayloadIndexes()
+    {
+        using FaroDb db = FaroDb.InMemory();
+        FaroDbCollection<string, Doc> col = db.GetOrCreateCollection<string, Doc>("docs", new CollectionOptions<Doc>
+        {
+            Dimensions = 4,
+            Distance = Distance.Cosine,
+            Index = new HnswOptions { Seed = 42 },
+            Schema = new PayloadSchema<Doc>()
+                .Keyword("tenant", d => d.Tenant)
+                .Numeric("score", d => d.Score)
+                .Bool("active", d => d.Active),
+            TypeInfo = DocContext.Default.Doc,
+        });
+
+        col.Upsert("drop", [1, 0, 0, 0], new Doc("a", null, 1.0, true));
+        col.Upsert("null-doc", [0, 1, 0, 0], new Doc(null, null, null, false));
+        col.Upsert("live-doc", [0, 0, 1, 0], new Doc("acme", null, 2.0, true));
+        Assert.True(col.Delete("drop"));
+
+        db.Vacuum();
+
+        Assert.Equal(["null-doc"], col.GetByFilter(Filter.IsNull("tenant"), 10).Select(x => x.Key).ToArray());
+        Assert.Equal(["null-doc"], col.GetByFilter(Filter.IsNull("score"), 10).Select(x => x.Key).ToArray());
+        Assert.Equal(["live-doc"], col.GetByFilter(Filter.Exists("tenant"), 10).Select(x => x.Key).ToArray());
     }
 
     [Fact]

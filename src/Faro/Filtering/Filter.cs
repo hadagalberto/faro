@@ -153,8 +153,8 @@ public abstract class Filter
     }
 
     /// <summary>
-    /// Creates a filter matching records that carry an indexed value for <paramref name="field"/>
-    /// (non-empty keyword, non-empty tag list, non-NaN number, or boolean).
+    /// Creates a filter matching records that carry an indexed non-null value for <paramref name="field"/>
+    /// (non-null keyword, non-empty tag list, non-null finite/non-NaN number, or non-null boolean).
     /// </summary>
     /// <param name="field">The declared field name.</param>
     /// <returns>The filter.</returns>
@@ -191,6 +191,23 @@ public abstract class Filter
     /// <returns>The filter.</returns>
     public static Filter Le(string field, double value) =>
         Range(field, double.NegativeInfinity, value, includeMin: true, includeMax: true);
+
+    /// <summary>
+    /// Creates a filter matching records whose value for a keyword, numeric, bool or tag field is
+    /// null (see <see cref="FieldValue.IsNull"/>).
+    /// </summary>
+    /// <remarks>
+    /// A null value matches no other leaf filter, so <c>!Filter.Eq(field, value)</c> includes the
+    /// records where the field is null, and <c>!Filter.IsNull(field)</c> selects those where it has
+    /// a value.
+    /// </remarks>
+    /// <param name="field">The declared field name.</param>
+    /// <returns>The filter.</returns>
+    public static Filter IsNull(string field)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(field);
+        return new IsNullFilter(field);
+    }
 
     /// <summary>Negates a filter.</summary>
     /// <param name="filter">The filter to negate.</param>
@@ -301,7 +318,7 @@ public abstract class Filter
 
         internal override bool Matches(IFieldValueLookup values)
         {
-            if (!values.TryGet(field, out FieldValue stored))
+            if (!values.TryGet(field, out FieldValue stored) || stored.IsNull)
             {
                 return false;
             }
@@ -341,7 +358,8 @@ public abstract class Filter
         internal override HashSet<int> Evaluate(FilterIndexView view) => view.Bool(field).Get(value);
 
         internal override bool Matches(IFieldValueLookup values) =>
-            values.TryGet(field, out FieldValue stored) && stored.Kind == FieldKind.Bool && stored.AsBool() == value;
+            values.TryGet(field, out FieldValue stored) && !stored.IsNull && stored.Kind == FieldKind.Bool &&
+            stored.AsBool() == value;
 
         internal override void CollectFields(HashSet<string> fields) => fields.Add(field);
 
@@ -356,7 +374,8 @@ public abstract class Filter
         internal override HashSet<int> Evaluate(FilterIndexView view) => view.Numeric(field).Get(value);
 
         internal override bool Matches(IFieldValueLookup values) =>
-            values.TryGet(field, out FieldValue stored) && stored.Kind == FieldKind.Numeric && stored.Number == value;
+            values.TryGet(field, out FieldValue stored) && !stored.IsNull && stored.Kind == FieldKind.Numeric &&
+            stored.Number == value;
 
         internal override void CollectFields(HashSet<string> fields) => fields.Add(field);
 
@@ -378,7 +397,7 @@ public abstract class Filter
 
         internal override bool Matches(IFieldValueLookup values)
         {
-            if (!values.TryGet(field, out FieldValue stored) || stored.Kind != FieldKind.Numeric)
+            if (!values.TryGet(field, out FieldValue stored) || stored.IsNull || stored.Kind != FieldKind.Numeric)
             {
                 return false;
             }
@@ -404,7 +423,7 @@ public abstract class Filter
 
         internal override bool Matches(IFieldValueLookup values)
         {
-            if (!values.TryGet(field, out FieldValue stored))
+            if (!values.TryGet(field, out FieldValue stored) || stored.IsNull)
             {
                 return false;
             }
@@ -456,15 +475,14 @@ public abstract class Filter
 
         internal override bool Matches(IFieldValueLookup values)
         {
-            if (!values.TryGet(field, out FieldValue stored))
+            if (!values.TryGet(field, out FieldValue stored) || stored.IsNull)
             {
                 return false;
             }
 
             if (stored.Kind is FieldKind.Keyword or FieldKind.Text)
             {
-                string text = stored.AsString();
-                return text.Length != 0 && text.StartsWith(prefix, StringComparison.Ordinal);
+                return stored.AsString().StartsWith(prefix, StringComparison.Ordinal);
             }
 
             if (stored.Kind == FieldKind.Tag)
@@ -496,7 +514,7 @@ public abstract class Filter
 
         internal override bool Matches(IFieldValueLookup values)
         {
-            if (!values.TryGet(field, out FieldValue stored) || stored.Kind != FieldKind.Tag)
+            if (!values.TryGet(field, out FieldValue stored) || stored.IsNull || stored.Kind != FieldKind.Tag)
             {
                 return false;
             }
@@ -542,14 +560,14 @@ public abstract class Filter
 
         internal override bool Matches(IFieldValueLookup values)
         {
-            if (!values.TryGet(field, out FieldValue stored))
+            if (!values.TryGet(field, out FieldValue stored) || stored.IsNull)
             {
                 return false;
             }
 
             return stored.Kind switch
             {
-                FieldKind.Keyword or FieldKind.Text => stored.AsString().Length != 0,
+                FieldKind.Keyword or FieldKind.Text => true,
                 FieldKind.Tag => stored.AsTags().Count > 0,
                 FieldKind.Numeric => !double.IsNaN(stored.Number),
                 FieldKind.Bool => true,
@@ -563,6 +581,21 @@ public abstract class Filter
             uses.Add(new FieldUse(field, "Exists", [FieldKind.Keyword, FieldKind.Tag, FieldKind.Numeric, FieldKind.Bool]));
 
         internal override string Describe() => $"exists({field})";
+    }
+
+    private sealed class IsNullFilter(string field) : Filter
+    {
+        internal override HashSet<int> Evaluate(FilterIndexView view) => view.Nulls(field);
+
+        internal override bool Matches(IFieldValueLookup values) =>
+            values.TryGet(field, out FieldValue stored) && stored.IsNull;
+
+        internal override void CollectFields(HashSet<string> fields) => fields.Add(field);
+
+        internal override void CollectUses(List<FieldUse> uses) =>
+            uses.Add(new FieldUse(field, "IsNull", [FieldKind.Keyword, FieldKind.Numeric, FieldKind.Bool, FieldKind.Tag]));
+
+        internal override string Describe() => $"{field} is null";
     }
 
     private sealed class AndFilter(Filter left, Filter right) : Filter
